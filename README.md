@@ -41,8 +41,13 @@ npm start
 ```
 
 The `server` script loads `.env` automatically with Node's env-file support.
-`ADMIN_PASSWORD` is required; the server does not fall back to a source-code
-password.
+Enable Email/Password sign-in in Firebase Authentication and create a verified
+Firebase user for each administrator. Set `ADMIN_EMAILS` to a comma-separated
+allowlist of those verified email addresses. Set the `VITE_FIREBASE_*` values
+from the Firebase web app configuration; these are public client configuration,
+not service-account credentials. If an admin signs in before verifying their
+email, the admin page sends a verification email and asks them to sign in again
+after verification. The Firebase Admin service account remains server-only.
 
 Open `/admin` to sign in, create and edit draft quizzes, preview questions,
 configure the quiz, publish it, copy its `/quiz/{id}` link, and review results.
@@ -60,7 +65,84 @@ refresh/navigation, and connectivity events as possible interruptions, not
 proof of misconduct. Candidate instructions disclose these records before the
 attempt begins.
 
-Admin sessions are process-local and are cleared when the server restarts.
-Keep the server running for the expiry sweep, use HTTPS in production, and
-restrict Firestore access to the server service account. Candidate results are
-paginated; CSV export is available per quiz.
+Admin API requests use Firebase ID tokens, which the server verifies and
+authorizes against `ADMIN_EMAILS`. Keep the server running for the expiry
+sweep, use HTTPS in production, and restrict Firestore access to the server
+service account. Candidate results are paginated; CSV export is available per
+quiz.
+
+## Deploy: Netlify frontend + Cloud Run API
+
+The browser app is static on Netlify; the Express API runs on Cloud Run. The
+Firebase Admin SDK credentials stay on Cloud Run. Never upload `.env` or the
+service-account JSON to Netlify or commit either one.
+
+### 1. Create the Cloud Run service identity
+
+Choose a Cloud Run region (for example `europe-west1`) and create a runtime
+service account:
+
+```sh
+gcloud iam service-accounts create quiz-platform-runtime \
+  --project quiz-8ffe0
+gcloud projects add-iam-policy-binding quiz-8ffe0 \
+  --member="serviceAccount:quiz-platform-runtime@quiz-8ffe0.iam.gserviceaccount.com" \
+  --role="roles/datastore.user"
+```
+
+Use the Cloud Run service identity for Firestore access; do not copy the local
+service-account JSON to Cloud Run.
+
+### 2. Create the Netlify site
+
+Connect this repository to Netlify. Set the build command to `npm run build`
+and publish directory to `dist` (already configured in `netlify.toml`). Add
+the production Netlify origin, for example `https://your-site.netlify.app`, to
+the Cloud Run `CORS_ORIGINS` setting in the next step. Set the
+`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`,
+`VITE_FIREBASE_PROJECT_ID`, and `VITE_FIREBASE_APP_ID` build variables in
+Netlify from the Firebase web app configuration. These browser configuration
+values are public; never put the service-account JSON or its credentials in
+Netlify.
+
+### 3. Deploy the API to Cloud Run
+
+From the project directory, deploy the included Dockerfile. Replace the region
+and Netlify origin if needed:
+
+```sh
+gcloud run deploy quiz-platform \
+  --source . \
+  --project quiz-8ffe0 \
+  --region europe-west1 \
+  --allow-unauthenticated \
+  --service-account quiz-platform-runtime@quiz-8ffe0.iam.gserviceaccount.com \
+  --set-env-vars FIREBASE_PROJECT_ID=quiz-8ffe0,CORS_ORIGINS=https://your-site.netlify.app,ADMIN_EMAILS=admin@example.com \
+  --min 1 \
+  --no-cpu-throttling
+```
+
+The public service endpoint is intentional for participants; admin routes still
+require a valid Firebase ID token from an email listed in `ADMIN_EMAILS`. The
+minimum instance and always-allocated CPU keep the in-process deadline
+finalizer running, and may incur ongoing Cloud Run charges. The server also
+finalizes overdue attempts when they reconnect.
+
+### 4. Connect Netlify to the API
+
+Copy the Cloud Run service URL from the deployment output. In Netlify, set
+`VITE_API_BASE_URL` to that URL. Also configure the Firebase web app values
+listed above in Netlify's build environment.
+
+```text
+VITE_API_BASE_URL=https://your-cloud-run-service-url
+```
+
+Do not add a trailing slash. Trigger a new Netlify deploy after setting it.
+If you use a custom Netlify domain, add its exact HTTPS origin to Cloud Run's
+comma-separated `CORS_ORIGINS` and redeploy the service.
+
+Admin sessions use short-lived bearer tokens instead of cross-site cookies, so
+the separate Netlify and Cloud Run origins work without third-party cookies.
+The frontend sends no Firebase Admin credentials; Firestore access remains
+server-side through the Cloud Run service account.

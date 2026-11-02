@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { apiFetch } from "../lib/api";
 
 type QuestionType = "single" | "multiple" | "boolean" | "short";
 interface Option { id: string; text: string }
@@ -17,7 +18,7 @@ interface Attempt {
 interface Props { quizId: string }
 
 const request = async <T,>(url: string, init?: RequestInit): Promise<T> => {
-  const response = await fetch(url, init);
+  const response = await apiFetch(url, init);
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     throw new Error(body.error || "Request failed");

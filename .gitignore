@@ -14,6 +14,7 @@ dist-ssr
 .env
 .env.*
 !.env.example
+!.env.netlify.example
 /data/
 *-firebase-adminsdk-*.json
 service-account*.json

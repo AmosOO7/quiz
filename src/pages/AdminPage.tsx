@@ -1,4 +1,7 @@
 import { useEffect, useState } from "react";
+import { onAuthStateChanged, sendEmailVerification, signInWithEmailAndPassword, signOut } from "firebase/auth";
+import { apiFetch } from "../lib/api";
+import { auth } from "../lib/firebase";
 
 type QuestionType = "single" | "multiple" | "boolean" | "short";
 interface Option { id: string; text: string }
@@ -47,7 +50,7 @@ const isCompletedQuiz = (quiz: Quiz, now: number) =>
     (Boolean(quiz.participantCount) && quiz.completedCount === quiz.participantCount));
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
+  const response = await apiFetch(url, {
     ...init,
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
@@ -65,6 +68,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export default function AdminPage() {
   const [now, setNow] = useState(0);
   const [authenticated, setAuthenticated] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [quizzes, setQuizzes] = useState<Quiz[]>([]);
   const [selected, setSelected] = useState<Quiz | null>(null);
@@ -94,22 +99,62 @@ export default function AdminPage() {
     setQuizzes(data);
   };
   useEffect(() => {
-    void request<{ authenticated: boolean }>("/api/admin/session")
-      .then(async () => { setAuthenticated(true); await loadQuizzes(); })
-      .catch((reason: unknown) => {
-        if (!(reason instanceof Error) || reason.message !== "Unauthorized") {
-          setError(reason instanceof Error ? reason.message : "Admin session could not be checked");
+    return onAuthStateChanged(auth, (user) => {
+      void (async () => {
+        if (!user) {
+          setAuthenticated(false);
+          setAuthReady(true);
+          return;
         }
-      });
+        try {
+          await request<{ authenticated: boolean }>("/api/admin/session");
+          setError("");
+          setAuthenticated(true);
+          await loadQuizzes();
+        } catch (reason) {
+          setAuthenticated(false);
+          setError(reason instanceof Error ? reason.message : "Admin account could not be verified");
+          await signOut(auth);
+        } finally {
+          setAuthReady(true);
+        }
+      })();
+    }, (reason) => {
+      setError(reason.message);
+      setAuthReady(true);
+    });
   }, []);
 
   const login = async (event: React.FormEvent) => {
     event.preventDefault(); setBusy(true); setError("");
     try {
-      await request("/api/admin/login", { method: "POST", body: JSON.stringify({ password }) });
-      setAuthenticated(true); await loadQuizzes();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Login failed"); }
+      const credential = await signInWithEmailAndPassword(auth, email.trim(), password);
+      if (!credential.user.emailVerified) {
+        await sendEmailVerification(credential.user);
+        await signOut(auth);
+        throw new Error("Verify your admin email using the link we sent, then sign in again.");
+      }
+      await request<{ authenticated: boolean }>("/api/admin/session");
+      setAuthenticated(true);
+      await loadQuizzes();
+    } catch (reason) {
+      if (auth.currentUser) await signOut(auth);
+      setError(reason instanceof Error ? reason.message : "Sign in failed");
+    }
     finally { setBusy(false); }
+  };
+
+  const logout = async () => {
+    setBusy(true);
+    try {
+      await signOut(auth);
+      setAuthenticated(false);
+      setSelected(null);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Sign out failed");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const createQuiz = async () => {
@@ -178,6 +223,21 @@ export default function AdminPage() {
       setNotice(`${label} copied.`);
     } catch { setError("Clipboard access was denied. Select and copy the link manually."); }
   };
+  const exportResults = async (quizId: string) => {
+    try {
+      const response = await apiFetch(`/api/admin/quizzes/${quizId}/export.csv`);
+      if (!response.ok) throw new Error("CSV export failed");
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `quiz-${quizId}-results.csv`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "CSV export failed");
+    }
+  };
   const deleteQuiz = async (id: string) => {
     if (!window.confirm("Delete this draft quiz? Completed participant attempts are preserved.")) return;
     try {
@@ -242,12 +302,14 @@ export default function AdminPage() {
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Scores could not be released"); }
   };
 
+  if (!authReady) return <main className="admin-container"><section className="admin-card admin-login"><p>Checking administrator session…</p></section></main>;
   if (!authenticated) return (
     <main className="admin-container"><section className="admin-card admin-login">
       <p className="admin-kicker">ASSESSMENT WORKSPACE</p><h1>Administrator sign in</h1>
       <p>Manage quizzes, candidates, and results in one place.</p>
       <form className="admin-form" onSubmit={(event) => void login(event)}>
-        <label>Admin password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required /></label>
+        <label>Admin email<input type="email" autoComplete="username" value={email} onChange={(event) => setEmail(event.target.value)} required /></label>
+        <label>Password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required /></label>
         {error && <p className="admin-error" role="alert">{error}</p>}
         <button className="admin-primary" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
       </form>
@@ -306,12 +368,12 @@ export default function AdminPage() {
 
   return (
     <main className="admin-container admin-wide"><section className="admin-card dashboard">
-      <header className="admin-heading"><div><p className="admin-kicker">ASSESSMENT WORKSPACE</p><h1>Quiz dashboard</h1><p>Create, publish, and review assessments.</p></div><button className="admin-secondary" onClick={async () => { await request("/api/admin/logout", { method: "POST" }); setAuthenticated(false); }}>Sign out</button></header>
+      <header className="admin-heading"><div><p className="admin-kicker">ASSESSMENT WORKSPACE</p><h1>Quiz dashboard</h1><p>Create, publish, and review assessments.</p></div><button className="admin-secondary" onClick={() => void logout()}>Sign out</button></header>
       {error && <p className="admin-error" role="alert">{error}</p>}{notice && <p className="admin-success">{notice}</p>}
       <div className="dashboard-stats"><div><span>Total quizzes</span><strong>{quizzes.length}</strong></div><div><span>Published</span><strong>{quizzes.filter((q) => q.status === "published" && !isCompletedQuiz(q, now)).length}</strong></div><div><span>Completed</span><strong>{quizzes.filter((q) => isCompletedQuiz(q, now)).length}</strong></div><div><span>Candidate attempts</span><strong>{quizzes.reduce((sum, quiz) => sum + (quiz.participantCount || 0), 0)}</strong></div></div>
       <div className="section-title"><div><h2>Your quizzes</h2><p>Draft, published, and completed assessments</p></div><button className="admin-primary" onClick={() => void createQuiz()} disabled={busy}>＋ Create quiz</button></div>
       {quizzes.length === 0 ? <div className="empty-state"><h3>Your quiz library starts here</h3><p>Create your first assessment and add questions without changing code.</p><button className="admin-primary" onClick={() => void createQuiz()}>Create your first quiz</button></div> : <div className="quiz-list">{quizzes.map((quiz) => <article className="quiz-card" key={quiz.id}><div className="quiz-card-main"><span className={`status-pill status-${quiz.status}`}>{quiz.status}</span><h3>{quiz.title}</h3><p>{quiz.description || "No description yet"}</p><small>{quiz.questions.length} questions · {Math.round(quiz.durationSeconds / 60)} min · {quiz.participantCount || 0} attempts</small></div>                                    <div className="quiz-card-actions">{quiz.status !== "published" && <button className="admin-secondary" onClick={() => setSelected(quiz)}>Edit</button>}{quiz.status === "published" && <span className={`status-pill ${isCompletedQuiz(quiz, now) ? "status-draft" : "status-published"}`}>{isCompletedQuiz(quiz, now) ? "completed" : "published"}</span>}{quiz.status === "published" && <button className="admin-secondary" onClick={() => void unpublishQuiz(quiz.id)}>Unpublish</button>}{quiz.status === "published" && <button className="admin-secondary" onClick={() => void copyText(`${window.location.origin}/quiz/${quiz.id}`, "Participant link")}>Copy participant link</button>}<button className="admin-secondary" onClick={() => void duplicateQuiz(quiz.id)}>Duplicate</button><button className="admin-secondary" onClick={() => void showResults(quiz.id)}>Results</button>{quiz.status !== "published" && <button className="text-button danger-text" onClick={() => void deleteQuiz(quiz.id)}>Delete</button>}</div></article>)}</div>}
-      {resultsFor && <section className="results-panel"><div className="section-title"><h2>Participant results · {resultsTotal}</h2><div className="result-actions"><button className="admin-secondary" onClick={() => void releaseResults(resultsFor)}>Release scores</button><a className="admin-secondary" href={`/api/admin/quizzes/${resultsFor}/export.csv`}>Export CSV</a><button className="text-button" onClick={() => setResultsFor(null)}>Close</button></div></div><div className="result-filters"><input placeholder="Filter this page by name or email" value={resultsSearch} onChange={(e) => setResultsSearch(e.target.value)} /><select value={resultsStatus} onChange={(e) => setResultsStatus(e.target.value)}><option value="all">All statuses</option><option value="in_progress">In progress</option><option value="submitted">Submitted</option></select><select value={resultsSort} onChange={(e) => setResultsSort(e.target.value)}><option value="date">Newest first</option><option value="score">Highest score first</option></select><button className="admin-secondary" disabled={resultsPage <= 1} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage - 2] || null, resultsPage - 1)}>Previous</button><span>Page {resultsPage} of {Math.max(1, Math.ceil(resultsTotal / 50))}</span><button className="admin-secondary" disabled={!resultsCursors[resultsPage]} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage] || null, resultsPage + 1)}>Next</button></div>{results.length ? <div className="results-table-wrap"><table><thead><tr><th>Candidate</th><th>Status</th><th>Score</th><th>Started</th><th>Submitted</th><th>Submission</th><th>Review</th></tr></thead><tbody>{visibleResults.map((result) => <tr key={result.id}><td>{result.candidateName}<small>{result.candidateEmail}</small></td><td>{result.completionStatus || result.status}</td><td>{result.score ?? "Needs grading"}{result.percentage !== undefined ? ` (${result.percentage}%)` : ""}</td><td>{result.startAt ? new Date(result.startAt).toLocaleString() : "—"}</td><td>{result.submittedAt ? new Date(result.submittedAt).toLocaleString() : "—"}</td><td>{result.submissionType === "automatic" ? "Auto (time expired)" : result.submissionType || "—"}</td><td><button className="text-button" onClick={() => void showAttempt(result)}>Review answers & activity</button></td></tr>)}</tbody></table>
+      {resultsFor && <section className="results-panel"><div className="section-title"><h2>Participant results · {resultsTotal}</h2><div className="result-actions"><button className="admin-secondary" onClick={() => void releaseResults(resultsFor)}>Release scores</button><button className="admin-secondary" onClick={() => void exportResults(resultsFor)}>Export CSV</button><button className="text-button" onClick={() => setResultsFor(null)}>Close</button></div></div><div className="result-filters"><input placeholder="Filter this page by name or email" value={resultsSearch} onChange={(e) => setResultsSearch(e.target.value)} /><select value={resultsStatus} onChange={(e) => setResultsStatus(e.target.value)}><option value="all">All statuses</option><option value="in_progress">In progress</option><option value="submitted">Submitted</option></select><select value={resultsSort} onChange={(e) => setResultsSort(e.target.value)}><option value="date">Newest first</option><option value="score">Highest score first</option></select><button className="admin-secondary" disabled={resultsPage <= 1} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage - 2] || null, resultsPage - 1)}>Previous</button><span>Page {resultsPage} of {Math.max(1, Math.ceil(resultsTotal / 50))}</span><button className="admin-secondary" disabled={!resultsCursors[resultsPage]} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage] || null, resultsPage + 1)}>Next</button></div>{results.length ? <div className="results-table-wrap"><table><thead><tr><th>Candidate</th><th>Status</th><th>Score</th><th>Started</th><th>Submitted</th><th>Submission</th><th>Review</th></tr></thead><tbody>{visibleResults.map((result) => <tr key={result.id}><td>{result.candidateName}<small>{result.candidateEmail}</small></td><td>{result.completionStatus || result.status}</td><td>{result.score ?? "Needs grading"}{result.percentage !== undefined ? ` (${result.percentage}%)` : ""}</td><td>{result.startAt ? new Date(result.startAt).toLocaleString() : "—"}</td><td>{result.submittedAt ? new Date(result.submittedAt).toLocaleString() : "—"}</td><td>{result.submissionType === "automatic" ? "Auto (time expired)" : result.submissionType || "—"}</td><td><button className="text-button" onClick={() => void showAttempt(result)}>Review answers & activity</button></td></tr>)}</tbody></table>
         {results.filter((result) => result.id === detailFor).map((result) => <article className="attempt-review" key={result.id}><div className="section-title"><h3>{result.candidateName} · {result.candidateEmail}</h3><span>{result.activityCounts ? Object.entries(result.activityCounts).map(([type, count]) => `${type.replaceAll("_", " ")} ${count}`).join(" · ") : ""}</span></div><h4>Answers</h4>{result.questionsSnapshot?.map((question) => { const grade = result.gradedAnswers?.[question.id]; const correctAnswer = question.options.filter((option) => question.correctOptionIds?.includes(option.id)).map((option) => option.text).join(", "); return <div className="review-answer" key={question.id}><strong>{question.prompt} ({question.points} pts)</strong><p>Answer: {Array.isArray(grade?.answer) ? grade.answer.map((id) => question.options.find((option) => option.id === id)?.text || id).join(", ") : question.options.find((option) => option.id === grade?.answer)?.text || grade?.answer || "No answer"}</p>{question.type !== "short" && <p>Correct answer: {correctAnswer}</p>}{grade?.status === "needs_manual_grading" && <label>Manual points (max {question.points})<input type="number" min="0" max={question.points} value={manualGrades[result.id]?.[question.id] || ""} onChange={(e) => setManualGrades((previous) => ({ ...previous, [result.id]: { ...previous[result.id], [question.id]: e.target.value } }))} /></label>}<small>{grade?.status === "needs_manual_grading" ? "Needs manual grading" : `${grade?.points ?? 0} / ${question.points} points${grade?.correct === undefined ? "" : grade.correct ? " · correct" : " · incorrect"}`}</small></div>; })}<button className="admin-primary" onClick={() => void gradeShortAnswers(result.id)}>Save manual grades</button><h4>Activity timeline</h4><ol>{(activityEvents[result.id] || []).map((event) => <li key={event.id}>{event.type.replaceAll("_", " ")} · {new Date(event.at).toLocaleString()}</li>)}</ol></article>)}
       </div> : <p>No candidate attempts yet.</p>}</section>}
     </section></main>

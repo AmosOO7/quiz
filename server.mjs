@@ -3,20 +3,30 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { FieldValue } from "firebase-admin/firestore";
-import { firestore } from "./firebase-admin.mjs";
+import { firebaseAuth, firestore } from "./firebase-admin.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const port = Number(process.env.PORT || 4173);
-if (!process.env.ADMIN_PASSWORD) {
-  throw new Error("Set ADMIN_PASSWORD before starting the quiz platform");
-}
-const adminPassword = process.env.ADMIN_PASSWORD;
-const adminSessionSeconds = 8 * 60 * 60;
+const adminEmails = new Set(
+  (process.env.ADMIN_EMAILS || "")
+    .split(",")
+    .map((email) => email.trim().toLowerCase())
+    .filter(Boolean),
+);
+const allowedOrigins = new Set(
+  [
+    ...(process.env.CORS_ORIGINS || "")
+      .split(",")
+      .map((origin) => origin.trim())
+      .filter(Boolean),
+    ...(process.env.NODE_ENV === "production"
+      ? []
+      : ["http://localhost:5173", "http://127.0.0.1:5173"]),
+  ],
+);
 const quizzes = firestore.collection("quizzes");
 const attempts = firestore.collection("quizAttempts");
-const loginFailures = new Map();
-const loginWindowMs = 15 * 60_000;
 const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const normalizeEmail = (email) => String(email || "").trim().toLowerCase();
 const idFor = (...parts) =>
@@ -33,28 +43,39 @@ const publicQuiz = (snapshot) => {
 };
 
 app.use(express.json({ limit: "500kb" }));
-
-const cookies = (request) =>
-  Object.fromEntries(
-    String(request.headers.cookie || "")
-      .split(";")
-      .map((part) => part.trim().split("="))
-      .filter((part) => part.length === 2)
-      .map(([key, value]) => [key, decodeURIComponent(value)]),
-  );
-const requireAdmin = (request, response, next) => {
-  const token = cookies(request).admin_session;
-  const [expires, signature] = String(token || "").split(".");
-  const validUntil = Number(expires);
-  const expected = crypto
-    .createHmac("sha256", adminPassword)
-    .update(String(validUntil))
-    .digest("hex");
-  const validSignature = signature && signature.length === expected.length &&
-    crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
-  if (!validSignature || validUntil <= Math.floor(Date.now() / 1000))
-    return response.status(401).json({ error: "Unauthorized" });
+app.get("/healthz", (_request, response) => response.status(200).send("ok"));
+app.use((request, response, next) => {
+  const origin = request.get("Origin");
+  if (origin && allowedOrigins.has(origin)) {
+    response.setHeader("Access-Control-Allow-Origin", origin);
+    response.setHeader("Vary", "Origin");
+    response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    response.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  }
+  if (request.method === "OPTIONS") {
+    if (!origin || !allowedOrigins.has(origin)) {
+      return response.status(403).end();
+    }
+    return response.status(204).end();
+  }
   next();
+});
+
+const requireAdmin = async (request, response, next) => {
+  const token = request.get("Authorization")?.replace(/^Bearer\s+/i, "");
+  if (!token) return response.status(401).json({ error: "Sign in required" });
+  if (!adminEmails.size)
+    return response.status(503).json({ error: "Admin email allowlist is not configured" });
+  try {
+    const user = await firebaseAuth.verifyIdToken(token, true);
+    const email = normalizeEmail(user.email);
+    if (!user.email_verified || !adminEmails.has(email))
+      return response.status(403).json({ error: "This verified account is not authorized as an admin" });
+    request.adminUser = { uid: user.uid, email };
+    next();
+  } catch {
+    response.status(401).json({ error: "Firebase sign-in expired. Sign in again." });
+  }
 };
 const handleError = (response, error, message) => {
   console.error(message, error);
@@ -170,39 +191,9 @@ async function enforceDeadline(ref, attempt) {
   return attempt;
 }
 
-app.post("/api/admin/login", (request, response) => {
-  const ip = request.ip || request.socket.remoteAddress || "unknown";
-  const current = loginFailures.get(ip);
-  if (current && Date.now() - current.startedAt < loginWindowMs && current.count >= 10)
-    return response.status(429).json({ error: "Too many sign-in attempts. Try again later." });
-  if (request.body.password !== adminPassword) {
-    const active = current && Date.now() - current.startedAt < loginWindowMs;
-    loginFailures.set(ip, {
-      startedAt: active ? current.startedAt : Date.now(),
-      count: active ? current.count + 1 : 1,
-    });
-    return response.status(401).json({ error: "Incorrect password" });
-  }
-  loginFailures.delete(ip);
-  const expires = Math.floor(Date.now() / 1000) + adminSessionSeconds;
-  const signature = crypto.createHmac("sha256", adminPassword).update(String(expires)).digest("hex");
-  const token = `${expires}.${signature}`;
-  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
-  response.setHeader(
-    "Set-Cookie",
-    `admin_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${adminSessionSeconds}${secure}`,
-  );
-  response.json({ ok: true });
-});
-app.get("/api/admin/session", requireAdmin, (_request, response) => response.json({ authenticated: true }));
-app.post("/api/admin/logout", requireAdmin, (_request, response) => {
-  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
-  response.setHeader(
-    "Set-Cookie",
-    `admin_session=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0${secure}`,
-  );
-  response.json({ ok: true });
-});
+app.get("/api/admin/session", requireAdmin, (request, response) =>
+  response.json({ authenticated: true, email: request.adminUser.email }),
+);
 
 app.get("/api/admin/quizzes", requireAdmin, async (_request, response) => {
   try {
