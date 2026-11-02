@@ -62,6 +62,16 @@ publish directory `dist` (configured in `netlify.toml`). No backend URL,
 service-account credentials, environment variables, or billing-enabled Google
 Cloud service is required.
 
+If configuring Firebase values in Netlify, use only the public web-app
+configuration variables `VITE_FIREBASE_API_KEY`,
+`VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, and
+`VITE_FIREBASE_APP_ID`. `netlify.toml` excludes only the Firebase API key and
+app ID from Netlify's secrets scan because they are required public browser
+configuration; secret scanning remains enabled. Remove obsolete backend
+variables such as `GOOGLE_APPLICATION_CREDENTIALS`, `ADMIN_SETUP_KEY`, and
+`VITE_API_BASE_URL` from Netlify settings. Never put a Firebase service-account
+JSON or private key in Netlify.
+
 ## Important limits of the no-server setup
 
 The browser-only design can use Firebase's no-cost Spark plan, subject to
