@@ -1,13 +1,15 @@
 import { getApp, getApps, initializeApp } from "firebase/app";
 import { getAuth } from "firebase/auth";
 
+const firebaseConfig = {
+  apiKey: "***REMOVED***",
+  authDomain: "quiz-8ffe0.firebaseapp.com",
+  projectId: "quiz-8ffe0",
+  appId: "1:1085757399568:web:41d2b9db2f2f5ed9946095",
+};
+
 const app = getApps().length
   ? getApp()
-  : initializeApp({
-      apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-      authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
-      projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
-      appId: import.meta.env.VITE_FIREBASE_APP_ID,
-    });
+  : initializeApp(firebaseConfig);
 
 export const auth = getAuth(app);

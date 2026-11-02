@@ -1,21 +1,667 @@
+import { signInAnonymously } from "firebase/auth";
+import {
+  addDoc,
+  collection,
+  doc,
+  getCountFromServer,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  runTransaction,
+  setDoc,
+  startAfter,
+  updateDoc,
+  where,
+  writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
+} from "firebase/firestore";
 import { auth } from "./firebase";
+import { firestore } from "./firestore";
 
-const configuredApiOrigin = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, "");
+interface QuizSettings {
+  [key: string]: unknown;
+  startAt?: string | null;
+  deadline?: string | null;
+  allowMultipleAttempts?: boolean;
+  access?: "public" | "restricted";
+  approvedEmails?: string[];
+  randomizeOptions?: boolean;
+  randomizeQuestions?: boolean;
+  releaseResults?: boolean;
+}
+interface JsonRecord {
+  [key: string]: unknown;
+  id?: string;
+  title?: string;
+  status?: string;
+  endAt?: string;
+  startAt?: string;
+  durationSeconds?: number;
+  type?: string;
+  points?: number;
+  correctOptionIds?: string[];
+  correctAnswer?: string;
+  options?: JsonRecord[];
+  questions?: JsonRecord[];
+  questionsSnapshot?: JsonRecord[];
+  settings?: QuizSettings;
+  answers?: Record<string, string | string[]>;
+  manualGrades?: Record<string, number>;
+  activityCounts?: Record<string, number>;
+  ownerUid?: string;
+  candidateEmail?: string;
+  candidateName?: string;
+  quizId?: string;
+  releaseResults?: boolean;
+  createdAt?: string;
+}
+const quizzes = collection(firestore, "quizzes");
+const attempts = collection(firestore, "quizAttempts");
+const adminRef = (uid: string) => doc(firestore, "admins", uid);
+const quizRef = (id: string) => doc(firestore, "quizzes", id);
+const keyRef = (id: string) => doc(firestore, "quizKeys", id);
+const attemptRef = (id: string) => doc(firestore, "quizAttempts", id);
+const isRecord = (value: unknown): value is JsonRecord =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+const normalizedEmail = (value: unknown) => String(value || "").trim().toLowerCase();
+const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const stableId = async (value: string) => {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+};
+const publicQuestion = (question: JsonRecord) => {
+  const result = { ...question };
+  delete result.correctOptionIds;
+  delete result.correctAnswer;
+  return result;
+};
+const publicQuiz = (id: string, value: JsonRecord) => {
+  const settings = { ...(value.settings || {}) };
+  delete settings.approvedEmails;
+  return {
+    id,
+    ...value,
+    settings,
+    questions: (value.questions || []).map(publicQuestion),
+  };
+};
 
-export function apiUrl(path: string): string {
-  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  return configuredApiOrigin ? `${configuredApiOrigin}${normalizedPath}` : normalizedPath;
+async function ensureSignedIn(candidate = false) {
+  if (!auth.currentUser && candidate) await signInAnonymously(auth);
+  if (!auth.currentUser) throw new Error("Sign in required");
+  return auth.currentUser;
+}
+
+async function isAdmin() {
+  const user = await ensureSignedIn();
+  let snapshot;
+  try {
+    snapshot = await getDoc(adminRef(user.uid));
+  } catch (reason) {
+    if (isPermissionDenied(reason)) {
+      throw new Error("Firestore denied access to your admin record. Deploy the current Firestore rules, then confirm admins/{your Firebase UID} has role set to admin.", { cause: reason });
+    }
+    throw reason;
+  }
+  return snapshot.exists() && snapshot.data().role === "admin";
+}
+
+async function requireAdmin() {
+  if (!(await isAdmin())) throw new Error("This Firebase account is not configured as the administrator");
+}
+
+function splitQuestions(questions: JsonRecord[] = []) {
+  const publicQuestions = [];
+  const answerQuestions = [];
+  for (const question of questions) {
+    const { correctOptionIds = [], correctAnswer = "", ...candidateQuestion } = question;
+    publicQuestions.push(candidateQuestion);
+    answerQuestions.push({ id: question.id, correctOptionIds, correctAnswer });
+  }
+  return { publicQuestions, answerQuestions };
+}
+
+async function adminQuiz(id: string): Promise<JsonRecord> {
+  const [quizSnapshot, keySnapshot] = await Promise.all([getDoc(quizRef(id)), getDoc(keyRef(id))]);
+  if (!quizSnapshot.exists()) throw new Error("Quiz not found");
+  let value = quizSnapshot.data() as JsonRecord;
+  const storedQuestions = value.questions || [];
+  const hasEmbeddedKeys = storedQuestions.some((question) =>
+    Object.hasOwn(question, "correctOptionIds") || Object.hasOwn(question, "correctAnswer"),
+  );
+  let keyQuestions = (keySnapshot.data()?.questions || []) as JsonRecord[];
+  if (hasEmbeddedKeys) {
+    const split = splitQuestions(storedQuestions);
+    const batch = writeBatch(firestore);
+    batch.update(quizRef(id), { questions: split.publicQuestions, publicData: true });
+    if (!keySnapshot.exists()) batch.set(keyRef(id), { questions: split.answerQuestions });
+    await batch.commit();
+    value = { ...value, questions: split.publicQuestions, publicData: true };
+    if (!keySnapshot.exists()) keyQuestions = split.answerQuestions;
+  } else if (value.publicData !== true) {
+    await updateDoc(quizRef(id), { publicData: true });
+    value = { ...value, publicData: true };
+  }
+  const answerById = new Map(keyQuestions.map((question) => [question.id, question]));
+  return {
+    id: quizSnapshot.id,
+    ...value,
+    questions: ((value.questions || []) as JsonRecord[]).map((question) => ({
+      ...question,
+      ...(answerById.get(question.id) || { correctOptionIds: [], correctAnswer: "" }),
+    })),
+  };
+}
+
+async function candidateQuiz(id: string): Promise<JsonRecord> {
+  const snapshot = await getDoc(quizRef(id));
+  if (!snapshot.exists() || snapshot.data().status !== "published" || snapshot.data().publicData !== true)
+    throw new Error("Quiz link is invalid or unavailable");
+  const quiz = snapshot.data() as JsonRecord;
+  if (quiz.settings?.startAt && Date.now() < Date.parse(quiz.settings.startAt))
+    throw new Error("This quiz has not opened yet");
+  return publicQuiz(snapshot.id, quiz);
+}
+
+async function scoringQuestions(quizId: string, snapshotQuestions: JsonRecord[]) {
+  const [quizSnapshot, keysSnapshot] = await Promise.all([getDoc(quizRef(quizId)), getDoc(keyRef(quizId))]);
+  if (!quizSnapshot.exists()) throw new Error("Quiz content is unavailable for scoring");
+  const sourceQuestions = (quizSnapshot.data().questions || []) as JsonRecord[];
+  const answerQuestions = (keysSnapshot.data()?.questions || []) as JsonRecord[];
+  const sourceById = new Map(sourceQuestions.map((question) => [question.id, question]));
+  const answersById = new Map(answerQuestions.map((question) => [question.id, question]));
+  return snapshotQuestions.flatMap((snapshotQuestion) => {
+    const source = sourceById.get(snapshotQuestion.id);
+    if (!source) return [];
+    const answerKey = answersById.get(snapshotQuestion.id);
+    const optionIds = (snapshotQuestion.options || []).map((option) => option.id);
+    const sourceOptions = source.options || [];
+    const options = optionIds.length
+      ? optionIds.flatMap((optionId) => sourceOptions.filter((option) => option.id === optionId))
+      : sourceOptions;
+    return [{ ...source, ...answerKey, options }];
+  });
+}
+
+async function responseJson(value: unknown, status = 200) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function quoteCsv(value: unknown) {
+  return `"${String(value ?? "").replaceAll('"', '""')}"`;
+}
+
+function calculateScore(
+  questions: JsonRecord[],
+  answers: Record<string, string | string[]>,
+  manualGrades: Record<string, number> = {},
+) {
+  let score = 0;
+  let possibleScore = 0;
+  let needsManualGrading = false;
+  const gradedAnswers: JsonRecord = {};
+  for (const question of questions) {
+    const points = Number(question.points) || 0;
+    const questionId = question.id || "";
+    possibleScore += points;
+    if (question.type === "short") {
+      const manualGrade = manualGrades[questionId];
+      if (Number.isFinite(manualGrade)) score += Math.min(points, Math.max(0, manualGrade));
+      else needsManualGrading = true;
+      gradedAnswers[questionId] = {
+        answer: answers[questionId] ?? "",
+        points: Number.isFinite(manualGrade) ? Math.min(points, Math.max(0, manualGrade)) : null,
+        status: Number.isFinite(manualGrade) ? "graded" : "needs_manual_grading",
+      };
+      continue;
+    }
+    const response = answers[questionId];
+    const selected = Array.isArray(response) ? [...response].sort() : [response].filter(Boolean);
+    const correct = [...(question.correctOptionIds || [])].sort();
+    const isCorrect = selected.length === correct.length && selected.every((value, index) => value === correct[index]);
+    if (isCorrect) score += points;
+    gradedAnswers[questionId] = { answer: response ?? null, correct: isCorrect, points: isCorrect ? points : 0 };
+  }
+  return {
+    score,
+    possibleScore,
+    percentage: possibleScore ? Math.round((score / possibleScore) * 10000) / 100 : 0,
+    needsManualGrading,
+    gradedAnswers,
+  };
+}
+
+async function finalizeAttempt(id: string, type: string): Promise<JsonRecord> {
+  const ref = attemptRef(id);
+  return runTransaction(firestore, async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists()) throw new Error("Attempt not found");
+    const attempt = snapshot.data() as JsonRecord;
+    if (attempt.status === "submitted") return { id, ...attempt };
+    const automatic = Date.now() >= Date.parse(attempt.endAt || "");
+    const questions = attempt.questionsSnapshot || [];
+    const data = {
+      status: "submitted",
+      submittedAt: new Date().toISOString(),
+      submissionType: automatic ? "automatic" : type,
+      completionStatus: questions.some((question) => question.type === "short")
+        ? "awaiting_grading"
+        : "graded",
+    };
+    transaction.update(ref, data);
+    return { id, ...attempt, ...data };
+  });
+}
+
+async function currentAttempt(snapshot: QueryDocumentSnapshot<DocumentData>): Promise<JsonRecord> {
+  const attempt = { id: snapshot.id, ...snapshot.data() } as JsonRecord;
+  if (attempt.status === "in_progress" && Date.now() >= Date.parse(attempt.endAt || ""))
+    return finalizeAttempt(snapshot.id, "automatic");
+  return attempt;
+}
+
+async function route(path: string, init: RequestInit): Promise<Response> {
+  const method = (init.method || "GET").toUpperCase();
+  const body = typeof init.body === "string" ? JSON.parse(init.body || "{}") : {};
+  const url = new URL(path, window.location.origin);
+  const pathname = url.pathname.replace(/\/+$/, "");
+  const parts = pathname.split("/").filter(Boolean);
+  const apiParts = parts[0] === "api" ? parts.slice(1) : parts;
+
+  if (apiParts[0] === "admin" && apiParts[1] === "session" && method === "GET") {
+    await requireAdmin();
+    return responseJson({ authenticated: true });
+  }
+  if (apiParts[0] === "admin" && apiParts[1] === "setup-status" && method === "GET")
+    return responseJson({ available: false, note: "Add the admin user's UID to Firestore's admins collection." });
+  if (apiParts[0] === "admin" && apiParts[1] === "setup" && method === "POST")
+    return responseJson({ error: "Admin accounts are configured in Firestore Console, not through public sign-up." }, 403);
+
+  if (apiParts[0] === "admin" && apiParts[1] === "quizzes" && apiParts.length === 2) {
+    await requireAdmin();
+    if (method === "GET") {
+      const snapshot = await getDocs(query(quizzes, orderBy("updatedAt", "desc"), limit(100)));
+      const records = await Promise.all(snapshot.docs.map(async (quizDoc) => {
+        const [count, complete] = await Promise.all([
+          getCountFromServer(query(attempts, where("quizId", "==", quizDoc.id))),
+          getCountFromServer(query(attempts, where("quizId", "==", quizDoc.id), where("status", "==", "submitted"))),
+        ]);
+        return { ...(await adminQuiz(quizDoc.id)), participantCount: count.data().count, completedCount: complete.data().count };
+      }));
+      return responseJson(records);
+    }
+    if (method === "POST") {
+      const title = String(body.title || "").trim();
+      const durationSeconds = Number(body.durationSeconds || 1800);
+      if (!title || !Number.isInteger(durationSeconds) || durationSeconds < 60)
+        return responseJson({ error: "Enter a title and valid time limit" }, 400);
+      const now = new Date().toISOString();
+      const ref = doc(quizzes);
+      const quiz = {
+        title, description: "", instructions: "", durationSeconds, questions: [],
+        settings: {
+          randomizeQuestions: false, randomizeOptions: false, allowBackNavigation: true,
+          releaseResults: false, allowMultipleAttempts: false, access: "public",
+          approvedEmails: [], startAt: null, deadline: null,
+        },
+        status: "draft", createdAt: now, updatedAt: now, publishedAt: null, publicData: true,
+      };
+      const batch = writeBatch(firestore);
+      batch.set(ref, quiz);
+      batch.set(keyRef(ref.id), { questions: [] });
+      await batch.commit();
+      return responseJson({ quiz: { id: ref.id, ...quiz } }, 201);
+    }
+  }
+
+  if (apiParts[0] === "admin" && apiParts[1] === "quizzes" && apiParts[2]) {
+    await requireAdmin();
+    const id = apiParts[2];
+    const action = apiParts[3];
+    const ref = quizRef(id);
+    if (!action && method === "GET") return responseJson({ quiz: await adminQuiz(id) });
+    if (!action && method === "PUT") {
+      const existing = await getDoc(ref);
+      if (!existing.exists()) return responseJson({ error: "Quiz not found" }, 404);
+      if (existing.data().status === "published") return responseJson({ error: "Unpublish the quiz before editing it" }, 409);
+      const attemptsCount = await getCountFromServer(query(attempts, where("quizId", "==", id)));
+      if (attemptsCount.data().count > 0)
+        return responseJson({ error: "This quiz already has participant attempts. Duplicate it to make changes without altering existing results." }, 409);
+      const sourceQuestions: JsonRecord[] = Array.isArray(body.questions) ? body.questions.filter(isRecord) : [];
+      const settings = isRecord(body.settings) ? body.settings : {};
+      const approvedEmails: unknown[] = Array.isArray(settings.approvedEmails) ? settings.approvedEmails : [];
+      if (!String(body.title || "").trim() || String(body.title).trim().length > 160 ||
+          !Number.isInteger(body.durationSeconds) || body.durationSeconds < 60 ||
+          !["public", "restricted"].includes(String(settings.access)) ||
+          approvedEmails.some((email: unknown) => typeof email !== "string" || !validEmail.test(normalizedEmail(email))) ||
+          (settings.startAt && !Number.isFinite(Date.parse(String(settings.startAt)))) ||
+          (settings.deadline && !Number.isFinite(Date.parse(String(settings.deadline)))) ||
+          (settings.startAt && settings.deadline && Date.parse(String(settings.deadline)) <= Date.parse(String(settings.startAt))) ||
+          sourceQuestions.length < 1 ||
+          sourceQuestions.some((question: JsonRecord) => {
+            const options = question.options || [];
+            const correctIds = question.correctOptionIds || [];
+            return !["single", "multiple", "boolean", "short"].includes(String(question.type)) ||
+              !String(question.prompt || "").trim() ||
+              !Number.isFinite(Number(question.points)) ||
+              Number(question.points) < 0 ||
+              (question.type !== "short" && (
+                options.length < 2 ||
+                options.some((option: JsonRecord) => !String(option.text || "").trim()) ||
+                correctIds.length < 1 ||
+                correctIds.some((optionId: string) => !options.some((option: JsonRecord) => option.id === optionId))
+              ));
+          }))
+        return responseJson({ error: "Check the quiz title, settings, and every question before saving." }, 400);
+      const { publicQuestions, answerQuestions } = splitQuestions(sourceQuestions);
+      const quizData = { ...body };
+      delete quizData.id;
+      const batch = writeBatch(firestore);
+      batch.update(ref, { ...quizData, questions: publicQuestions, publicData: true, updatedAt: new Date().toISOString() });
+      batch.set(keyRef(id), { questions: answerQuestions });
+      await batch.commit();
+      return responseJson({ ok: true });
+    }
+    if (!action && method === "DELETE") {
+      const snap = await getDoc(ref);
+      if (!snap.exists() || snap.data().status !== "draft") return responseJson({ error: "Only draft quizzes can be deleted" }, 409);
+      const batch = writeBatch(firestore);
+      batch.delete(ref);
+      batch.delete(keyRef(id));
+      await batch.commit();
+      return responseJson({ ok: true });
+    }
+    if (action === "publish" && method === "POST") {
+      const snap = await getDoc(ref);
+      if (!snap.exists()) return responseJson({ error: "Quiz not found" }, 404);
+      if (!(snap.data().questions || []).length) return responseJson({ error: "Add questions before publishing" }, 400);
+      const status = body.publish ? "published" : "draft";
+      await updateDoc(ref, { status, publishedAt: body.publish ? new Date().toISOString() : null, updatedAt: new Date().toISOString() });
+      return responseJson({ ok: true, status });
+    }
+    if (action === "duplicate" && method === "POST") {
+      const source = await adminQuiz(id);
+      if (!source.questions?.length) return responseJson({ error: "There are no questions to duplicate." }, 400);
+      const now = new Date().toISOString();
+      const duplicate = {
+        ...source,
+        title: `${source.title || "Untitled quiz"} (copy)`,
+        questions: (source.questions || []).map((question) => ({
+          ...question,
+          id: crypto.randomUUID(),
+          options: (question.options || []).map((option) => ({ ...option, id: crypto.randomUUID() })),
+        })),
+        settings: { ...(source.settings || {}), startAt: null, deadline: null },
+        status: "draft", publishedAt: null, createdAt: now, updatedAt: now,
+        publicData: true,
+      };
+      const duplicateRef = doc(quizzes);
+      const { publicQuestions, answerQuestions } = splitQuestions(duplicate.questions);
+      const duplicateData = { ...duplicate };
+      delete duplicateData.id;
+      const batch = writeBatch(firestore);
+      batch.set(duplicateRef, { ...duplicateData, questions: publicQuestions });
+      batch.set(keyRef(duplicateRef.id), { questions: answerQuestions });
+      await batch.commit();
+      return responseJson({ quiz: { id: duplicateRef.id, ...duplicate } }, 201);
+    }
+    if (action === "release-results" && method === "POST") {
+      const resultSnapshot = await getDocs(query(attempts, where("quizId", "==", id), where("status", "==", "submitted")));
+      const updates = await Promise.all(resultSnapshot.docs.map(async (item) => {
+        const data = item.data();
+        const questions = await scoringQuestions(id, data.questionsSnapshot || []);
+        const grade = calculateScore(questions, data.answers || {}, data.manualGrades || {});
+        return {
+          ref: item.ref,
+          data: {
+            ...grade,
+            completionStatus: grade.needsManualGrading ? "awaiting_grading" : "graded",
+            releaseResults: true,
+          },
+        };
+      }));
+      for (let offset = 0; offset < updates.length; offset += 400) {
+        const batch = writeBatch(firestore);
+        updates.slice(offset, offset + 400).forEach(({ ref, data }) => batch.update(ref, data));
+        await batch.commit();
+      }
+      return responseJson({ released: resultSnapshot.size });
+    }
+    if (action === "results" && method === "GET") {
+      const cursor = url.searchParams.get("cursor");
+      const base = [where("quizId", "==", id), orderBy("createdAt", "desc")];
+      const [totalSnapshot, cursorSnapshot] = await Promise.all([
+        getCountFromServer(query(attempts, where("quizId", "==", id))),
+        cursor ? getDoc(attemptRef(cursor)) : Promise.resolve(null),
+      ]);
+      const pageQuery = cursorSnapshot?.exists()
+        ? query(attempts, ...base, startAfter(cursorSnapshot), limit(50))
+        : query(attempts, ...base, limit(50));
+      const pageSnapshot = await getDocs(pageQuery);
+      const pageDocs = pageSnapshot.docs;
+      const records = await Promise.all(pageDocs.map(async (item) => {
+        const attempt = item.data();
+        const [allQuestions, eventSnapshot] = await Promise.all([
+          scoringQuestions(id, attempt.questionsSnapshot || []),
+          getDocs(query(collection(attemptRef(item.id), "events"), limit(1000))),
+        ]);
+        const grade = calculateScore(allQuestions, attempt.answers || {}, attempt.manualGrades || {});
+        const activityCounts: Record<string, number> = {};
+        eventSnapshot.docs.forEach((event) => {
+          const type = String(event.data().type || "");
+          activityCounts[type] = (activityCounts[type] || 0) + 1;
+        });
+        return {
+          id: item.id,
+          ...attempt,
+          ...grade,
+          activityCounts,
+          completionStatus: grade.needsManualGrading ? "awaiting_grading" : "graded",
+        };
+      }));
+      return responseJson({
+        attempts: records,
+        nextCursor: pageDocs.length === 50 ? pageDocs.at(-1)?.id || null : null,
+        total: totalSnapshot.data().count,
+      });
+    }
+    if (action === "export.csv" && method === "GET") {
+      const snapshots = await getDocs(query(attempts, where("quizId", "==", id), orderBy("createdAt", "desc"), limit(5000)));
+      const rows = [["name", "email", "status", "score", "possibleScore", "percentage", "startedAt", "submittedAt", "submissionType"]];
+      for (const item of snapshots.docs) {
+        const data = item.data();
+        const questions = await scoringQuestions(id, data.questionsSnapshot || []);
+        const grade = calculateScore(questions, data.answers || {}, data.manualGrades || {});
+        rows.push([data.candidateName, data.candidateEmail, data.status, grade.score, grade.possibleScore, grade.percentage, data.startAt, data.submittedAt, data.submissionType].map(quoteCsv) as never);
+      }
+      return new Response(rows.map((row) => row.join(",")).join("\r\n"), {
+        headers: { "Content-Type": "text/csv", "Content-Disposition": `attachment; filename="quiz-${id}-results.csv"` },
+      });
+    }
+  }
+
+  if (apiParts[0] === "admin" && apiParts[1] === "attempts" && apiParts[2]) {
+    await requireAdmin();
+    const id = apiParts[2];
+    const action = apiParts[3];
+    if (action === "events" && method === "GET") {
+      const events = await getDocs(query(collection(attemptRef(id), "events"), orderBy("at", "asc"), limit(1000)));
+      return responseJson(events.docs.map((item) => ({ id: item.id, ...item.data() })));
+    }
+    if (action === "grade" && method === "POST") {
+      const ref = attemptRef(id);
+      const snap = await getDoc(ref);
+      if (!snap.exists()) return responseJson({ error: "Attempt not found" }, 404);
+      const existing = snap.data();
+      const questions = await scoringQuestions(existing.quizId, existing.questionsSnapshot || []);
+      const submittedGrades = isRecord(body.grades) ? body.grades : {};
+      const grades: Record<string, number> = {};
+      for (const [questionId, grade] of Object.entries(submittedGrades)) {
+        const question = questions.find((item) => item.id === questionId);
+        const points = Number(question?.points);
+        const numericGrade = Number(grade);
+        if (question?.type !== "short" || !Number.isFinite(numericGrade) || numericGrade < 0 || numericGrade > points)
+          return responseJson({ error: "Each manual grade must be a valid score within that question's points." }, 400);
+        grades[questionId] = numericGrade;
+      }
+      const combinedGrades = { ...(existing.manualGrades || {}), ...grades };
+      const result = calculateScore(questions, existing.answers || {}, combinedGrades);
+      await updateDoc(ref, {
+        manualGrades: combinedGrades,
+        ...result,
+        completionStatus: result.needsManualGrading ? "awaiting_grading" : "graded",
+      });
+      return responseJson({ ok: true });
+    }
+  }
+
+  if (apiParts[0] === "quizzes" && apiParts[1]) {
+    const id = apiParts[1];
+    if (apiParts.length === 2 && method === "GET") return responseJson({ quiz: await candidateQuiz(id) });
+    if (apiParts[2] === "attempts" && method === "GET") {
+      const user = await ensureSignedIn(true);
+      const email = normalizedEmail(url.searchParams.get("email"));
+      const resumeToken = new Headers(init.headers).get("Authorization")?.replace(/^Bearer\s+/i, "") || "";
+      if (resumeToken.length < 32) return responseJson({ attempt: null });
+      let snapshot;
+      try {
+        snapshot = await getDoc(attemptRef(resumeToken));
+      } catch (reason) {
+        if (isPermissionDenied(reason)) return responseJson({ attempt: null });
+        throw reason;
+      }
+      if (!snapshot.exists() || snapshot.data().ownerUid !== user.uid ||
+          snapshot.data().quizId !== id || snapshot.data().candidateEmail !== email)
+        return responseJson({ attempt: null });
+      const attempt = await currentAttempt(snapshot);
+      return responseJson({
+        attempt: Object.fromEntries(Object.entries(attempt).filter(([key]) => !["questionsSnapshot", "answers", "ownerUid"].includes(key))),
+        answers: snapshot.data().answers || {},
+        questions: attempt.questionsSnapshot || [],
+      });
+    }
+    if (apiParts[2] === "attempts" && method === "POST") {
+      const user = await ensureSignedIn(true);
+      const quiz = await candidateQuiz(id);
+      const settings = quiz.settings || {};
+      const quizQuestions = quiz.questions || [];
+      const durationSeconds = quiz.durationSeconds || 1800;
+      const email = normalizedEmail(body.email);
+      const name = String(body.fullName || "").trim();
+      const requestedToken = String(body.resumeToken || "");
+      if (!validEmail.test(email) || !name || body.consent !== true)
+        return responseJson({ error: "Enter a name, valid email, and acknowledge the data notice" }, 400);
+      if (requestedToken.length < 32 || requestedToken.includes("/"))
+        return responseJson({ error: "Candidate session token is invalid" }, 400);
+      const resumeToken = settings.allowMultipleAttempts
+        ? requestedToken
+        : await stableId(`${id}:${email}`);
+      const ref = attemptRef(resumeToken);
+      if (settings.access === "restricted" && !(settings.approvedEmails || []).includes(email))
+        return responseJson({ error: "This email is not approved for this quiz" }, 403);
+      if (settings.deadline && Date.now() >= Date.parse(settings.deadline))
+        return responseJson({ error: "This quiz deadline has passed" }, 410);
+      const orderedQuestions = quizQuestions.map((question) => ({
+        ...question,
+        ...(settings.randomizeOptions ? { options: [...(question.options || [])].sort(() => Math.random() - 0.5) } : {}),
+      }));
+      if (settings.randomizeQuestions) orderedQuestions.sort(() => Math.random() - 0.5);
+      const startMs = Date.now();
+      const now = new Date(startMs).toISOString();
+      const attempt = {
+        quizId: id,
+        quizTitle: quiz.title || "",
+        candidateName: name,
+        candidateEmail: email,
+        ownerUid: user.uid,
+        consentedAt: now,
+        status: "in_progress",
+        createdAt: now,
+        startAt: now,
+        endAt: new Date(Math.min(startMs + durationSeconds * 1000, settings.deadline ? Date.parse(settings.deadline) : Infinity)).toISOString(),
+        submittedAt: null,
+        submissionType: null,
+        durationSeconds,
+        releaseResults: Boolean(settings.releaseResults),
+        questionsSnapshot: orderedQuestions,
+        answers: {},
+        activityCounts: { tab_switch: 0, focus_loss: 0, fullscreen_exit: 0, refresh: 0, online: 0, offline: 0 },
+      };
+      await setDoc(ref, attempt);
+      return responseJson({ attempt: { id: ref.id, ...attempt }, resumeToken, questions: orderedQuestions }, 201);
+    }
+  }
+
+  if (apiParts[0] === "attempts" && apiParts[1]) {
+    const user = await ensureSignedIn(true);
+    const id = apiParts[1];
+    const ref = attemptRef(id);
+    const snapshot = await getDoc(ref);
+    if (!snapshot.exists() || snapshot.data().ownerUid !== user.uid)
+      return responseJson({ error: "Attempt not found" }, 404);
+    const initial = snapshot.data();
+    const current = initial.status === "in_progress" && Date.now() >= Date.parse(initial.endAt)
+      ? await finalizeAttempt(id, "automatic")
+      : { id, ...initial };
+    const action = apiParts[2];
+    if (!action && method === "GET") {
+      return responseJson({
+        attempt: Object.fromEntries(Object.entries(current).filter(([key]) => !["questionsSnapshot", "answers", "ownerUid"].includes(key))),
+        questions: current.status === "submitted" ? [] : current.questionsSnapshot,
+        answers: current.answers || {},
+      });
+    }
+    if (action === "answers" && method === "PUT") {
+      if (current.status !== "in_progress") return responseJson({ error: "Attempt is closed" }, 409);
+      const answers: JsonRecord = {};
+      const questions = current.questionsSnapshot as JsonRecord[];
+      for (const [questionId, answer] of Object.entries(body.answers || {})) {
+        const question = questions.find((item) => item.id === questionId);
+        if (!question) continue;
+        if (question.type === "short") answers[questionId] = String(answer || "").slice(0, 5000);
+        else {
+          const optionIds = new Set((question.options || []).map((option) => option.id));
+          answers[questionId] = question.type === "multiple"
+            ? [...new Set((Array.isArray(answer) ? answer : []).filter((optionId): optionId is string => typeof optionId === "string" && optionIds.has(optionId)))]
+            : typeof answer === "string" && optionIds.has(answer) ? answer : "";
+        }
+      }
+      await updateDoc(ref, { answers, lastSavedAt: new Date().toISOString() });
+      return responseJson({ ok: true });
+    }
+    if (action === "events" && method === "POST") {
+      const type = String(body.type || "");
+      if (!["tab_switch", "focus_loss", "fullscreen_exit", "refresh", "online", "offline"].includes(type))
+        return responseJson({ error: "Invalid activity event" }, 400);
+      await addDoc(collection(ref, "events"), { type, at: new Date().toISOString() });
+      return responseJson({ ok: true });
+    }
+    if (action === "submit" && method === "POST") {
+      const result = await finalizeAttempt(id, body.type === "automatic" ? "automatic" : "manual");
+      return responseJson({ attempt: Object.fromEntries(Object.entries(result).filter(([key]) => !["questionsSnapshot", "answers", "ownerUid"].includes(key))) });
+    }
+  }
+
+  return responseJson({ error: "Not found" }, 404);
+}
+
+function isPermissionDenied(reason: unknown) {
+  return isRecord(reason) && reason.code === "permission-denied";
 }
 
 export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
-  const headers = new Headers(init.headers);
-  const user = auth.currentUser;
-  if (user && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${await user.getIdToken()}`);
+  try {
+    return await route(path, init);
+  } catch (reason) {
+    const message = isPermissionDenied(reason) && path.includes("/admin/")
+      ? "Admin account check passed, but Firestore denied a dashboard operation. Deploy the current Firestore rules to project quiz-8ffe0, then sign out and back in."
+      : reason instanceof Error ? reason.message : "The Firebase request failed";
+    return responseJson({ error: message }, message.includes("not configured as the administrator") ? 403 : 500);
   }
-  return fetch(apiUrl(path), {
-    ...init,
-    headers,
-    credentials: "omit",
-  });
 }

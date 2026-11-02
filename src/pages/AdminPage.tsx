@@ -313,6 +313,7 @@ export default function AdminPage() {
         {error && <p className="admin-error" role="alert">{error}</p>}
         <button className="admin-primary" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
       </form>
+      <a href="/admin/setup">How to enable admin access</a>
     </section></main>
   );
 

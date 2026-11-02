@@ -1,13 +1,18 @@
-import AdminPage from "./pages/AdminPage";
-import CandidateTest from "./pages/CandidateTest";
+import { lazy, Suspense } from "react";
 import "./App.css";
+
+const AdminPage = lazy(() => import("./pages/AdminPage"));
+const AdminSetupPage = lazy(() => import("./pages/AdminSetupPage"));
+const CandidateTest = lazy(() => import("./pages/CandidateTest"));
 
 function App() {
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
-  if (path === "/admin") return <AdminPage />;
+  const loading = <main className="schedule-status"><section><p>Loading assessment platform…</p></section></main>;
+  if (path === "/admin") return <Suspense fallback={loading}><AdminPage /></Suspense>;
+  if (path === "/admin/setup") return <Suspense fallback={loading}><AdminSetupPage /></Suspense>;
 
   const match = path.match(/^\/quiz\/([A-Za-z0-9_-]+)$/);
-  if (match) return <CandidateTest quizId={match[1]} />;
+  if (match) return <Suspense fallback={loading}><CandidateTest quizId={match[1]} /></Suspense>;
 
   return (
     <main className="landing-shell">

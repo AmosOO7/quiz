@@ -7,9 +7,4 @@ export default defineConfig({
   resolve: {
     dedupe: ["@firebase/app"],
   },
-  server: {
-    proxy: {
-      "/api": "http://localhost:4173",
-    },
-  },
 })

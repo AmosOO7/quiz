@@ -9,13 +9,10 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "deploy:firestore": "npx --yes firebase-tools@15.34.2 deploy --only firestore --project quiz-8ffe0",
-    "server": "node --env-file-if-exists=.env server.mjs",
-    "start": "npm run build && npm run server"
+    "start": "vite --host 0.0.0.0"
   },
   "dependencies": {
-    "express": "^5.3.0",
     "firebase": "^12.19.0",
-    "firebase-admin": "^14.5.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

@@ -13,23 +13,6 @@
       "queryScope": "COLLECTION",
       "fields": [
         { "fieldPath": "quizId", "order": "ASCENDING" },
-        { "fieldPath": "candidateEmail", "order": "ASCENDING" },
-        { "fieldPath": "resumeTokenHash", "order": "ASCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "quizAttempts",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "status", "order": "ASCENDING" },
-        { "fieldPath": "endAt", "order": "ASCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "quizAttempts",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "quizId", "order": "ASCENDING" },
         { "fieldPath": "status", "order": "ASCENDING" }
       ]
     }

@@ -2,6 +2,78 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function adminRecordPath(uid) {
+      return /databases/$(database)/documents/admins/$(uid);
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && exists(adminRecordPath(request.auth.uid))
+        && get(adminRecordPath(request.auth.uid)).data.role == "admin";
+    }
+
+    match /admins/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    match /quizzes/{quizId} {
+      allow get: if isAdmin()
+        || (resource.data.status == "published" && resource.data.publicData == true);
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /quizKeys/{quizId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /quizAttempts/{attemptId} {
+      allow create: if signedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.status == "in_progress"
+        && !request.resource.data.keys().hasAny([
+          "score", "possibleScore", "percentage", "manualGrades", "gradedAnswers"
+        ]);
+      allow get: if isAdmin()
+        || (signedIn() && resource.data.ownerUid == request.auth.uid);
+      allow list: if isAdmin()
+        || (signedIn() && resource.data.ownerUid == request.auth.uid);
+      allow update: if isAdmin()
+        || (
+          signedIn()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.status == "in_progress"
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.quizId == resource.data.quizId
+          && request.resource.data.status in ["in_progress", "submitted"]
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            "answers", "lastSavedAt", "status", "submittedAt", "submissionType",
+            "completionStatus"
+          ])
+          && !request.resource.data.keys().hasAny([
+            "score", "possibleScore", "percentage", "manualGrades", "gradedAnswers"
+          ])
+        );
+      allow delete: if isAdmin();
+
+      match /events/{eventId} {
+        allow create: if signedIn()
+          && get(/databases/$(database)/documents/quizAttempts/$(attemptId)).data.ownerUid == request.auth.uid
+          && request.resource.data.keys().hasOnly(["type", "at"]);
+        allow read: if isAdmin()
+          || (
+            signedIn()
+            && get(/databases/$(database)/documents/quizAttempts/$(attemptId)).data.ownerUid == request.auth.uid
+          );
+        allow update, delete: if isAdmin();
+      }
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

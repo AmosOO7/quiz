@@ -1,148 +1,83 @@
-# Quiz Platform
+# Quiz platform
 
-The app now provides a Firestore-backed quiz builder, participant quiz flow,
-server-scored attempts, activity records, admin results, and CSV export. Quiz
-answers are no longer embedded Google Forms.
+The app is a static React/Vite site hosted on Netlify. Firebase Authentication
+and Cloud Firestore provide sign-in and persistence directly from the browser.
+There is no Express backend, Cloud Run service, service-account key, or
+`VITE_API_BASE_URL`.
 
-## Firebase setup
-
-Create a Cloud Firestore database in project `quiz-8ffe0`, then provide the
-server's service-account credentials. Do not put a private key in the browser or
-commit it to this repository.
-
-Copy `.env.example` to `.env` and set your values there. `.env` is ignored by
-Git. A local `.env` has already been configured with the credential path you
-provided; replace its admin password before using the app beyond local
-development.
-
-For Google Cloud hosting, use the runtime's attached service account and
-Application Default Credentials instead of a downloaded key. The server uses
-Firebase Admin SDK credentials to write data. Firebase Authentication and
-candidate/admin login records are not used; the admin password is held by the
-server environment, and participant email/name are stored with their quiz
-attempt.
-
-Deploy the Firestore rules and indexes before using the app:
-
-```sh
-npm run deploy:firestore
-```
-
-The index definitions are in `firestore.indexes.json`, and client-side direct
-Firestore access is denied by `firestore.rules`. This command runs the Firebase
-CLI through `npx`, so a global Firebase CLI installation is not required. The
-default Firebase project is `quiz-8ffe0` in `.firebaserc`.
-
-## Run
+## Local development
 
 ```sh
 npm install
-npm start
+npm run dev
 ```
 
-The `server` script loads `.env` automatically with Node's env-file support.
-Enable Email/Password sign-in in Firebase Authentication and create a verified
-Firebase user for each administrator. Set `ADMIN_EMAILS` to a comma-separated
-allowlist of those verified email addresses. Set the `VITE_FIREBASE_*` values
-from the Firebase web app configuration; these are public client configuration,
-not service-account credentials. If an admin signs in before verifying their
-email, the admin page sends a verification email and asks them to sign in again
-after verification. The Firebase Admin service account remains server-only.
+The Firebase web app configuration for project `quiz-8ffe0` is included in
+the app. No local or Netlify environment variables are required.
 
-Open `/admin` to sign in, create and edit draft quizzes, preview questions,
-configure the quiz, publish it, copy its `/quiz/{id}` link, and review results.
-Candidates open the share link, provide their name and email, and complete
-their own independently saved attempt.
+## Firebase setup
 
-Answers autosave to Firestore. The server calculates objective scores, flags
-short-answer items for manual grading, and enforces the end time independently
-of the browser clock. A server-side sweep automatically finalizes expired
-attempts; if the service is temporarily unavailable at the deadline, the
-attempt is finalized on the next server request after it comes back.
+In Firebase Console for project `quiz-8ffe0`:
 
-Monitoring records browser-observable visibility, focus, full-screen,
-refresh/navigation, and connectivity events as possible interruptions, not
-proof of misconduct. Candidate instructions disclose these records before the
-attempt begins.
+1. In **Authentication → Sign-in method**, enable **Email/Password** and
+   **Anonymous**. Admins sign in with email/password; candidates are silently
+   assigned anonymous Firebase identities so their attempts can be isolated.
+2. In **Authentication → Settings → Authorized domains**, add
+   `quazeez.netlify.app` (and any custom domain).
+3. In **Firestore Database**, create the database if it does not exist.
+4. Deploy the Firestore rules and indexes from this project:
 
-Admin API requests use Firebase ID tokens, which the server verifies and
-authorizes against `ADMIN_EMAILS`. Keep the server running for the expiry
-sweep, use HTTPS in production, and restrict Firestore access to the server
-service account. Candidate results are paginated; CSV export is available per
-quiz.
+   ```sh
+   npm run deploy:firestore
+   ```
 
-## Deploy: Netlify frontend + Cloud Run API
+5. In **Authentication → Users**, create the administrator account and verify
+   its email.
+6. Copy that user's UID. In **Firestore Database → Data**, create a collection
+   named `admins`; add a document whose document ID is the exact UID and whose
+   field is `role` with string value `admin`.
 
-The browser app is static on Netlify; the Express API runs on Cloud Run. The
-Firebase Admin SDK credentials stay on Cloud Run. Never upload `.env` or the
-service-account JSON to Netlify or commit either one.
+   Only a project administrator should create this document. Firestore rules
+   deny client writes to `admins`, so signing up in Firebase does not grant
+   admin privileges. The UI sign-in is available at `/admin`; `/admin/setup`
+   shows these provisioning steps.
 
-### 1. Create the Cloud Run service identity
+Quiz public content is kept separate from answer keys: published quiz records
+omit correct answers, and `quizKeys` is only readable by the configured admin.
+Candidates can read/write only their own attempt records and activity events.
+Admin records are manually provisioned in Firestore Console because a
+browser-only Firebase app has no trusted server to securely choose its first
+administrator.
 
-Choose a Cloud Run region (for example `europe-west1`) and create a runtime
-service account:
+On the first admin dashboard load, legacy quiz documents are migrated so
+correct answers are moved into admin-only `quizKeys` documents before their
+published quiz content becomes available to candidates. Have the admin open
+the dashboard once after deploying the new Firestore rules and before sharing
+existing quiz links.
 
-```sh
-gcloud iam service-accounts create quiz-platform-runtime \
-  --project quiz-8ffe0
-gcloud projects add-iam-policy-binding quiz-8ffe0 \
-  --member="serviceAccount:quiz-platform-runtime@quiz-8ffe0.iam.gserviceaccount.com" \
-  --role="roles/datastore.user"
-```
+## Publish on Netlify
 
-Use the Cloud Run service identity for Firestore access; do not copy the local
-service-account JSON to Cloud Run.
+Connect this repository to Netlify. Use build command `npm run build` and
+publish directory `dist` (configured in `netlify.toml`). No backend URL,
+service-account credentials, environment variables, or billing-enabled Google
+Cloud service is required.
 
-### 2. Create the Netlify site
+## Important limits of the no-server setup
 
-Connect this repository to Netlify. Set the build command to `npm run build`
-and publish directory to `dist` (already configured in `netlify.toml`). Add
-the production Netlify origin, for example `https://your-site.netlify.app`, to
-the Cloud Run `CORS_ORIGINS` setting in the next step. Set the
-`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`,
-`VITE_FIREBASE_PROJECT_ID`, and `VITE_FIREBASE_APP_ID` build variables in
-Netlify from the Firebase web app configuration. These browser configuration
-values are public; never put the service-account JSON or its credentials in
-Netlify.
+The browser-only design can use Firebase's no-cost Spark plan, subject to
+Firebase quota limits. It does not provide trusted server execution:
 
-### 3. Deploy the API to Cloud Run
+- The countdown and automatic submission run in the candidate's browser. A
+  disconnected attempt is finalized when that browser reconnects; time,
+  device-clock, and submission state cannot be enforced while the browser is
+  offline or tampered with.
+- Candidate answers are saved to Firestore, but final scoring is calculated
+  in the admin browser when results are reviewed or released. It is not
+  server-validated.
+- Anonymous Firebase identities protect attempts between ordinary browsers,
+  but they are not proof of a participant's real-world identity. Email is
+  collected for reporting and is not independently verified.
 
-From the project directory, deploy the included Dockerfile. Replace the region
-and Netlify origin if needed:
-
-```sh
-gcloud run deploy quiz-platform \
-  --source . \
-  --project quiz-8ffe0 \
-  --region europe-west1 \
-  --allow-unauthenticated \
-  --service-account quiz-platform-runtime@quiz-8ffe0.iam.gserviceaccount.com \
-  --set-env-vars FIREBASE_PROJECT_ID=quiz-8ffe0,CORS_ORIGINS=https://your-site.netlify.app,ADMIN_EMAILS=admin@example.com \
-  --min 1 \
-  --no-cpu-throttling
-```
-
-The public service endpoint is intentional for participants; admin routes still
-require a valid Firebase ID token from an email listed in `ADMIN_EMAILS`. The
-minimum instance and always-allocated CPU keep the in-process deadline
-finalizer running, and may incur ongoing Cloud Run charges. The server also
-finalizes overdue attempts when they reconnect.
-
-### 4. Connect Netlify to the API
-
-Copy the Cloud Run service URL from the deployment output. In Netlify, set
-`VITE_API_BASE_URL` to that URL. Also configure the Firebase web app values
-listed above in Netlify's build environment.
-
-```text
-VITE_API_BASE_URL=https://your-cloud-run-service-url
-```
-
-Do not add a trailing slash. Trigger a new Netlify deploy after setting it.
-If you use a custom Netlify domain, add its exact HTTPS origin to Cloud Run's
-comma-separated `CORS_ORIGINS` and redeploy the service.
-
-Admin sessions use short-lived bearer tokens instead of cross-site cookies, so
-the separate Netlify and Cloud Run origins work without third-party cookies.
-The frontend sends no Firebase Admin credentials; Firestore access remains
-server-side through the Cloud Run service account.
+These are platform limitations, not evidence that a candidate cheated. For
+trusted deadline enforcement or tamper-resistant scoring, a backend would be
+required.
