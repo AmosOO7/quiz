@@ -1,0 +1,302 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+type QuestionType = "single" | "multiple" | "boolean" | "short";
+interface Option { id: string; text: string }
+interface Question { id: string; type: QuestionType; prompt: string; points: number; options: Option[] }
+interface Quiz {
+  id: string; title: string; description: string; instructions: string;
+  durationSeconds: number; questions: Question[];
+  settings: { allowBackNavigation: boolean; releaseResults: boolean; allowMultipleAttempts: boolean };
+}
+interface Attempt {
+  id: string; status: string; startAt: string; endAt: string;
+  submittedAt: string | null; submissionType: string | null;
+  score?: number; possibleScore?: number; percentage?: number;
+  completionStatus?: string;
+}
+interface Props { quizId: string }
+
+const request = async <T,>(url: string, init?: RequestInit): Promise<T> => {
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.error || "Request failed");
+  }
+  return response.json();
+};
+const json = (body: object, token?: string): RequestInit => ({
+  method: "POST",
+  headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+  body: JSON.stringify(body),
+});
+const formatTime = (seconds: number) => `${Math.floor(seconds / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
+const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const sessionKey = (quizId: string, email: string) => `quiz-session:${quizId}:${email.toLowerCase()}`;
+const answersKey = (attemptId: string) => `quiz-answers:${attemptId}`;
+const eventsKey = (attemptId: string) => `quiz-events:${attemptId}`;
+
+export default function CandidateTest({ quizId }: Props) {
+  const [quiz, setQuiz] = useState<Quiz | null>(null);
+  const [attempt, setAttempt] = useState<Attempt | null>(null);
+  const [questions, setQuestions] = useState<Question[]>([]);
+  const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
+  const [currentIndex, setCurrentIndex] = useState(0);
+  const [fullName, setFullName] = useState("");
+  const [email, setEmail] = useState("");
+  const [consent, setConsent] = useState(false);
+  const [resumeToken, setResumeToken] = useState("");
+  const [page, setPage] = useState<"instructions" | "test" | "done">("instructions");
+  const [busy, setBusy] = useState(true);
+  const [now, setNow] = useState(0);
+  const [error, setError] = useState("");
+  const [warning, setWarning] = useState("");
+  const [saved, setSaved] = useState(true);
+  const [confirmSubmit, setConfirmSubmit] = useState(false);
+  const submitLock = useRef(false);
+  const saveTimer = useRef<number | null>(null);
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  const saveRevision = useRef(0);
+  const normalizedEmail = email.trim().toLowerCase();
+
+  useEffect(() => {
+    let active = true;
+    request<{ quiz: Quiz }>(`/api/quizzes/${quizId}`)
+      .then(({ quiz: value }) => { if (active) setQuiz(value); })
+      .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "Quiz unavailable"))
+      .finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, [quizId]);
+
+  const saveAnswers = useCallback(async (next: Record<string, string | string[]>) => {
+    if (!attempt || !resumeToken || attempt.status !== "in_progress") return;
+    const revision = ++saveRevision.current;
+    localStorage.setItem(answersKey(attempt.id), JSON.stringify(next));
+    setSaved(false);
+    saveQueue.current = saveQueue.current.then(async () => {
+      await request(`/api/attempts/${attempt.id}/answers`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${resumeToken}` },
+        body: JSON.stringify({ answers: next }),
+      });
+      if (revision === saveRevision.current) setSaved(true);
+    }).catch(() => {
+      setWarning("Connection interrupted. Your latest answers are saved on this device and will sync when connection returns.");
+    });
+    await saveQueue.current;
+  }, [attempt, resumeToken]);
+
+  const submit = useCallback(async (automatic: boolean) => {
+    if (!attempt || !resumeToken || submitLock.current) return;
+    submitLock.current = true;
+    setBusy(true);
+    try {
+      await saveQueue.current;
+      const localAnswers = localStorage.getItem(answersKey(attempt.id));
+      const latestAnswers = localAnswers ? JSON.parse(localAnswers) as Record<string, string | string[]> : answers;
+      await request(`/api/attempts/${attempt.id}/answers`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${resumeToken}` },
+        body: JSON.stringify({ answers: latestAnswers }),
+      }).catch(() => undefined);
+      const { attempt: result } = await request<{ attempt: Attempt }>(
+        `/api/attempts/${attempt.id}/submit`,
+        json({ type: automatic ? "automatic" : "manual" }, resumeToken),
+      );
+      setAttempt(result);
+      setPage("done");
+      localStorage.removeItem(answersKey(attempt.id));
+      if (document.fullscreenElement) await document.exitFullscreen().catch(() => undefined);
+    } catch (reason) {
+      submitLock.current = false;
+      setError(reason instanceof Error ? reason.message : "Submission failed. Reconnect and try again.");
+    } finally { setBusy(false); }
+  }, [attempt, resumeToken, answers]);
+
+  useEffect(() => {
+    if (!attempt || page !== "test" || attempt.status !== "in_progress") return;
+    const tick = () => {
+      const current = Date.now();
+      setNow(current);
+      if (current >= Date.parse(attempt.endAt)) void submit(true);
+    };
+    tick();
+    const timer = window.setInterval(tick, 500);
+    return () => window.clearInterval(timer);
+  }, [attempt, page, submit]);
+
+  useEffect(() => {
+    if (!attempt || page !== "test" || !resumeToken) return;
+    const record = (type: string) => {
+      void request(`/api/attempts/${attempt.id}/events`, json({ type }, resumeToken)).catch(() => {
+        const queued = JSON.parse(localStorage.getItem(eventsKey(attempt.id)) || "[]") as string[];
+        localStorage.setItem(eventsKey(attempt.id), JSON.stringify([...queued, type]));
+      });
+    };
+    const onVisibility = () => { if (document.hidden) { record("tab_switch"); setWarning("You left the quiz page. This activity was recorded as a possible interruption."); } };
+    const onBlur = () => { record("focus_loss"); setWarning("The quiz window lost focus. This activity was recorded."); };
+    const onFullscreen = () => { if (!document.fullscreenElement) { record("fullscreen_exit"); setWarning("Full-screen mode was exited. Return to full screen if possible."); } };
+    const onOnline = () => {
+      const queued = JSON.parse(localStorage.getItem(eventsKey(attempt.id)) || "[]") as string[];
+      void (async () => {
+        for (const type of queued) await request(`/api/attempts/${attempt.id}/events`, json({ type }, resumeToken)).catch(() => undefined);
+        localStorage.removeItem(eventsKey(attempt.id));
+        record("online");
+        const local = localStorage.getItem(answersKey(attempt.id));
+        if (local) await saveAnswers(JSON.parse(local));
+      })();
+    };
+    const onOffline = () => { record("offline"); setWarning("You are offline. Answers will sync when you reconnect."); };
+    const onPageHide = () => record("refresh");
+    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("fullscreenchange", onFullscreen);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("fullscreenchange", onFullscreen);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [attempt, page, resumeToken, saveAnswers]);
+
+  const begin = async () => {
+    if (!quiz || !validEmail.test(normalizedEmail) || !fullName.trim()) return;
+    setBusy(true); setError("");
+    try {
+      if (document.fullscreenEnabled) {
+        await document.documentElement.requestFullscreen().catch(() => {
+          setWarning("Full-screen could not be enabled. Continue in standard window mode.");
+        });
+      } else {
+        setWarning("Full-screen is unavailable in this browser; you can continue in this window.");
+      }
+      const key = sessionKey(quizId, normalizedEmail);
+      let token = localStorage.getItem(key) || "";
+      if (!token) {
+        token = `${crypto.randomUUID()}${crypto.randomUUID()}`;
+        localStorage.setItem(key, token);
+      }
+      let existing: { attempt: Attempt | null; answers?: Record<string, string | string[]>; questions?: Question[] } = { attempt: null };
+      if (token) {
+        existing = await request(`/api/quizzes/${quizId}/attempts?email=${encodeURIComponent(normalizedEmail)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      }
+      if (existing.attempt) {
+        const { attempt: resumed, answers: savedAnswers = {}, questions: resumedQuestions = [] } = existing;
+        if (resumed.status === "submitted") {
+          setAttempt(resumed); setPage("done"); return;
+        }
+        const local = localStorage.getItem(answersKey(resumed.id));
+        const restoredAnswers = local ? JSON.parse(local) as Record<string, string | string[]> : savedAnswers;
+        setAttempt(resumed); setAnswers(restoredAnswers); setQuestions(resumedQuestions);
+        setResumeToken(token); setPage("test");
+        if (local) {
+          await request(`/api/attempts/${resumed.id}/answers`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ answers: restoredAnswers }),
+          }).catch(() => setWarning("Some device-saved answers could not be synced yet."));
+        }
+      } else {
+        const result = await request<{ attempt: Attempt; resumeToken: string; questions: Question[] }>(
+          `/api/quizzes/${quizId}/attempts`,
+          json({ fullName: fullName.trim(), email: normalizedEmail, consent, resumeToken: token }),
+        );
+        localStorage.setItem(key, result.resumeToken);
+        setResumeToken(result.resumeToken);
+        setAttempt(result.attempt); setQuestions(result.questions); setAnswers({});
+        setPage("test");
+      }
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not start this quiz"); }
+    finally { setBusy(false); }
+  };
+
+  const chooseAnswer = (question: Question, optionId: string, checked: boolean) => {
+    const current = answers[question.id];
+    let value: string | string[];
+    if (question.type === "multiple") {
+      const selected = Array.isArray(current) ? current : [];
+      value = checked ? [...selected, optionId] : selected.filter((item) => item !== optionId);
+    } else value = optionId;
+    const next = { ...answers, [question.id]: value };
+    setAnswers(next);
+    localStorage.setItem(answersKey(attempt!.id), JSON.stringify(next));
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => void saveAnswers(next), 350);
+  };
+
+  if (busy && !quiz) return <main className="schedule-status"><section><p>Loading quiz…</p></section></main>;
+  if (error && !quiz) return <main className="schedule-status"><section><h1>Quiz unavailable</h1><p>{error}</p></section></main>;
+  if (!quiz) return null;
+
+  if (page === "done") return (
+    <main className="schedule-status"><section className="completion-card"><span className="completion-icon">✓</span><p className="admin-kicker">{attempt?.submissionType === "automatic" ? "TIME EXPIRED" : "SUBMISSION COMPLETE"}</p><h1>{attempt?.submissionType === "automatic" ? "Your quiz was submitted automatically" : "Your quiz has been submitted"}</h1><p>{attempt?.completionStatus === "awaiting_grading" ? "Your objective answers were scored. Written responses are awaiting review." : "Your answers and completion time have been recorded."}</p>{quiz.settings.releaseResults && attempt?.completionStatus === "graded" && attempt.percentage !== undefined && <div className="candidate-score"><strong>{attempt.percentage}%</strong><span>{attempt.score} / {attempt.possibleScore} points</span></div>}{quiz.settings.allowMultipleAttempts && <button className="admin-primary" onClick={() => { localStorage.removeItem(sessionKey(quizId, normalizedEmail)); setAttempt(null); setResumeToken(""); setAnswers({}); setPage("instructions"); }}>Start another attempt</button>}</section></main>
+  );
+
+  if (page === "instructions") return (
+    <main className="candidate-shell"><section className="candidate-card">
+      <a className="brand-mark" href="/">ASSESSMENT PLATFORM</a><p className="admin-kicker">CANDIDATE BRIEFING</p>
+      <h1>{quiz.title}</h1><p className="candidate-description">{quiz.description}</p>
+      <div className="quiz-meta"><span>◷ {Math.ceil(quiz.durationSeconds / 60)} minutes</span><span>▤ {quiz.questions.length} questions</span></div>
+      {quiz.instructions && <div className="instruction-copy">{quiz.instructions}</div>}
+      <ul className="candidate-rules"><li>Use a laptop or desktop browser for the best experience.</li><li>The timer begins when you start and the attempt is saved as you answer.</li><li>When time expires, saved answers are automatically submitted and the quiz locks.</li><li>Tab changes and window/full-screen interruptions may be recorded as signals, not proof of misconduct.</li><li>We record your identity, answers, start/submission times, and browser-visible activity events for assessment review.</li></ul>
+      <div className="identity-grid"><label>Full name<input autoComplete="name" maxLength={120} value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder="Your full name" /></label><label>Email address<input type="email" autoComplete="email" maxLength={254} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" /></label></div>
+      <p className="admin-note">Enter the same email used to register. Your email identifies this quiz attempt.</p>
+      <label className="consent-check"><input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} /><span>I understand the activity and answer data described above will be recorded for assessment review.</span></label>
+      {error && <p className="admin-error" role="alert">{error}</p>}
+      <button className="admin-primary candidate-start" disabled={busy || !validEmail.test(normalizedEmail) || !fullName.trim() || !consent} onClick={() => void begin()}>{busy ? "Preparing quiz…" : "Agree and start quiz"}</button>
+    </section></main>
+  );
+
+  const remaining = attempt ? Math.max(0, Math.ceil((Date.parse(attempt.endAt) - now) / 1000)) : 0;
+  const progress = questions.length ? ((currentIndex + 1) / questions.length) * 100 : 0;
+  const setQuestionIndex = (index: number) => {
+    if (quiz.settings.allowBackNavigation || index >= currentIndex) {
+      setCurrentIndex(index);
+    }
+  };
+  return (
+    <QuizTaking
+      quiz={quiz} questions={questions} answers={answers}
+      currentIndex={currentIndex} progress={progress} remaining={remaining}
+      warning={warning} saved={saved} busy={busy} confirmSubmit={confirmSubmit}
+      locked={remaining <= 0 || attempt?.status !== "in_progress"}
+      setConfirmSubmit={setConfirmSubmit} setQuestionIndex={setQuestionIndex}
+      chooseAnswer={chooseAnswer} submit={submit}
+    />
+  );
+}
+
+function QuizTaking(props: {
+  quiz: Quiz; questions: Question[];
+  answers: Record<string, string | string[]>; currentIndex: number; progress: number;
+  remaining: number; warning: string; saved: boolean; busy: boolean;
+  locked: boolean;
+  confirmSubmit: boolean; setConfirmSubmit: (value: boolean) => void;
+  setQuestionIndex: (index: number) => void;
+  chooseAnswer: (question: Question, optionId: string, checked: boolean) => void;
+  submit: (automatic: boolean) => Promise<void>;
+}) {
+  const { quiz, questions, answers, currentIndex, progress, remaining, warning, saved, busy, locked, confirmSubmit, setConfirmSubmit, setQuestionIndex, chooseAnswer, submit } = props;
+  const question = questions[currentIndex];
+  return (
+    <main className="taking-shell">
+      <header className="taking-header"><a className="brand-mark" href="/">ASSESSMENT PLATFORM</a><div className="timer-bar"><span>TIME REMAINING</span><strong>{formatTime(remaining)}</strong></div><span className="save-state">{saved ? "✓ Saved" : "Saving…"}</span></header>
+      {warning && <div className="test-warning" role="status">{warning}</div>}
+      <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
+      <section className="taking-content"><div className="taking-title"><p className="admin-kicker">{quiz.title}</p><h1>Question {currentIndex + 1} <span>of {questions.length}</span></h1></div>
+        {question && <article className="candidate-question"><span className="question-points">{question.points} {question.points === 1 ? "point" : "points"}</span><h2>{question.prompt}</h2>
+          {question.type === "short" ? <textarea disabled={locked} aria-label="Your answer" rows={5} value={String(answers[question.id] || "")} onChange={(e) => chooseAnswer(question, e.target.value, true)} /> : <div className="candidate-options">{question.options.map((option) => { const current = answers[question.id]; const checked = Array.isArray(current) ? current.includes(option.id) : current === option.id; return <label className={`candidate-option ${checked ? "selected" : ""}`} key={option.id}><input disabled={locked} type={question.type === "multiple" ? "checkbox" : "radio"} name={question.id} checked={checked} onChange={(e) => chooseAnswer(question, option.id, e.target.checked)} /><span>{option.text}</span></label>; })}</div>}
+        </article>}
+        <div className="question-nav"><button className="admin-secondary" disabled={locked || currentIndex === 0 || !quiz.settings.allowBackNavigation} onClick={() => setQuestionIndex(currentIndex - 1)}>← Previous</button><span>{Object.keys(answers).length} answered</span>{currentIndex < questions.length - 1 ? <button className="admin-primary" disabled={locked} onClick={() => setQuestionIndex(currentIndex + 1)}>Next question →</button> : <button className="admin-primary" disabled={locked} onClick={() => setConfirmSubmit(true)}>Review & submit</button>}</div>
+        <nav className="question-index" aria-label="Question navigation">{questions.map((item, index) => <button key={item.id} className={index === currentIndex ? "current" : answers[item.id] ? "answered" : ""} onClick={() => setQuestionIndex(index)} disabled={locked || (!quiz.settings.allowBackNavigation && index < currentIndex)}>{index + 1}</button>)}</nav>
+      </section>
+      {confirmSubmit && <div className="modal-overlay" role="dialog" aria-modal="true"><section className="modal"><h2>Submit your quiz?</h2><p>{questions.length - Object.keys(answers).length} question(s) may be unanswered. You cannot change answers after submission.</p><div className="confirmation-actions"><button className="admin-secondary" onClick={() => setConfirmSubmit(false)}>Review answers</button><button className="admin-primary" disabled={busy} onClick={() => void submit(false)}>Confirm submission</button></div></section></div>}
+    </main>
+  );
+}

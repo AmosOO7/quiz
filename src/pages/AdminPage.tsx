@@ -1,0 +1,319 @@
+import { useEffect, useState } from "react";
+
+type QuestionType = "single" | "multiple" | "boolean" | "short";
+interface Option { id: string; text: string }
+interface Question {
+  id: string; type: QuestionType; prompt: string; options: Option[];
+  correctOptionIds: string[]; correctAnswer: string; points: number;
+}
+interface Quiz {
+  id: string; title: string; description: string; instructions: string;
+  durationSeconds: number; questions: Question[]; status: string;
+  participantCount?: number; completedCount?: number; settings: {
+    randomizeQuestions: boolean; randomizeOptions: boolean;
+    allowBackNavigation: boolean; releaseResults: boolean;
+    allowMultipleAttempts: boolean; access: "public" | "restricted";
+    approvedEmails: string[]; startAt: string | null; deadline: string | null;
+  };
+}
+interface Result {
+  id: string; candidateName: string; candidateEmail: string; status: string;
+  completionStatus?: string;
+  createdAt?: string;
+  score?: number; possibleScore?: number; percentage?: number;
+  submissionType?: string; startAt?: string; submittedAt?: string;
+  answers?: Record<string, string | string[]>;
+  gradedAnswers?: Record<string, { answer: string | string[]; correct?: boolean; points: number | null; status?: string }>;
+  questionsSnapshot?: Array<{ id: string; prompt: string; type: QuestionType; points: number; options: Option[]; correctOptionIds?: string[] }>;
+  activityCounts?: Record<string, number>;
+}
+
+const blankQuestion = (type: QuestionType = "single"): Question => ({
+  id: crypto.randomUUID(), type, prompt: "", points: 1,
+  options: type === "short" ? [] : type === "boolean"
+    ? [{ id: crypto.randomUUID(), text: "True" }, { id: crypto.randomUUID(), text: "False" }]
+    : [{ id: crypto.randomUUID(), text: "" }, { id: crypto.randomUUID(), text: "" }],
+  correctOptionIds: [], correctAnswer: "",
+});
+const localInput = (iso: string | null) => {
+  if (!iso) return "";
+  const date = new Date(iso);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+};
+const inputISO = (value: string) => value ? new Date(value).toISOString() : null;
+const isCompletedQuiz = (quiz: Quiz, now: number) =>
+  quiz.status === "published" &&
+  ((Boolean(quiz.settings.deadline) && Date.parse(quiz.settings.deadline!) <= now) ||
+    (Boolean(quiz.participantCount) && quiz.completedCount === quiz.participantCount));
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...init?.headers,
+    },
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.error || "Request failed. Please try again.");
+  }
+  if (response.status === 204) return undefined as T;
+  return response.json();
+}
+
+export default function AdminPage() {
+  const [now, setNow] = useState(0);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [password, setPassword] = useState("");
+  const [quizzes, setQuizzes] = useState<Quiz[]>([]);
+  const [selected, setSelected] = useState<Quiz | null>(null);
+  const [resultsFor, setResultsFor] = useState<string | null>(null);
+  const [results, setResults] = useState<Result[]>([]);
+  const [resultsPage, setResultsPage] = useState(1);
+  const [resultsCursors, setResultsCursors] = useState<Array<string | null>>([null]);
+  const [resultsTotal, setResultsTotal] = useState(0);
+  const [resultsSearch, setResultsSearch] = useState("");
+  const [resultsStatus, setResultsStatus] = useState("all");
+  const [resultsSort, setResultsSort] = useState("date");
+  const [detailFor, setDetailFor] = useState<string | null>(null);
+  const [activityEvents, setActivityEvents] = useState<Record<string, Array<{ id: string; type: string; at: string }>>>({});
+  const [manualGrades, setManualGrades] = useState<Record<string, Record<string, string>>>({});
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [preview, setPreview] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const loadQuizzes = async () => {
+    const data = await request<Quiz[]>("/api/admin/quizzes");
+    setQuizzes(data);
+  };
+  useEffect(() => {
+    void request<{ authenticated: boolean }>("/api/admin/session")
+      .then(async () => { setAuthenticated(true); await loadQuizzes(); })
+      .catch((reason: unknown) => {
+        if (!(reason instanceof Error) || reason.message !== "Unauthorized") {
+          setError(reason instanceof Error ? reason.message : "Admin session could not be checked");
+        }
+      });
+  }, []);
+
+  const login = async (event: React.FormEvent) => {
+    event.preventDefault(); setBusy(true); setError("");
+    try {
+      await request("/api/admin/login", { method: "POST", body: JSON.stringify({ password }) });
+      setAuthenticated(true); await loadQuizzes();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Login failed"); }
+    finally { setBusy(false); }
+  };
+
+  const createQuiz = async () => {
+    setBusy(true); setError("");
+    try {
+      const { quiz } = await request<{ quiz: Quiz }>("/api/admin/quizzes", {
+        method: "POST",
+        body: JSON.stringify({ title: "Untitled quiz", durationSeconds: 1800 }),
+      });
+      setSelected(quiz);
+      setNotice("Draft created. Add questions, then save and publish.");
+      await loadQuizzes();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Quiz could not be created"); }
+    finally { setBusy(false); }
+  };
+
+  const saveQuiz = async (publish?: boolean) => {
+    if (!selected) return;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      const payload = {
+        ...selected,
+        settings: {
+          ...selected.settings,
+          approvedEmails: selected.settings.approvedEmails.map((email) => email.trim().toLowerCase()).filter(Boolean),
+        },
+      };
+      await request(`/api/admin/quizzes/${selected.id}`, { method: "PUT", body: JSON.stringify(payload) });
+      if (publish !== undefined) {
+        await request(`/api/admin/quizzes/${selected.id}/publish`, {
+          method: "POST", body: JSON.stringify({ publish }),
+        });
+        setNotice(publish ? "Quiz published. Share the participant link below." : "Quiz unpublished.");
+      } else setNotice("Draft saved.");
+      await loadQuizzes();
+      if (publish) {
+        setSelected(null);
+        return;
+      }
+      const refreshed = await request<{ quiz: Quiz }>(`/api/admin/quizzes/${selected.id}`);
+      setSelected(refreshed.quiz);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Quiz could not be saved"); }
+    finally { setBusy(false); }
+  };
+
+  const duplicateQuiz = async (id: string) => {
+    try {
+      await request(`/api/admin/quizzes/${id}/duplicate`, { method: "POST" });
+      await loadQuizzes();
+      setNotice("Quiz duplicated as a draft.");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Duplicate failed"); }
+  };
+  const unpublishQuiz = async (id: string) => {
+    try {
+      await request(`/api/admin/quizzes/${id}/publish`, {
+        method: "POST",
+        body: JSON.stringify({ publish: false }),
+      });
+      await loadQuizzes();
+      setNotice("Quiz unpublished.");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Quiz could not be unpublished"); }
+  };
+  const copyText = async (value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setNotice(`${label} copied.`);
+    } catch { setError("Clipboard access was denied. Select and copy the link manually."); }
+  };
+  const deleteQuiz = async (id: string) => {
+    if (!window.confirm("Delete this draft quiz? Completed participant attempts are preserved.")) return;
+    try {
+      await request(`/api/admin/quizzes/${id}`, { method: "DELETE" });
+      if (selected?.id === id) setSelected(null);
+      await loadQuizzes();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Delete failed"); }
+  };
+  const showResults = async (id: string) => {
+    setError("");
+    try {
+      setResultsFor(id);
+      setResultsSearch("");
+      setResultsStatus("all");
+      setResultsCursors([null]);
+      await loadResults(id, null, 1);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Results could not be loaded"); }
+  };
+  const loadResults = async (id: string, cursor: string | null, page: number) => {
+    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+    const data = await request<{ attempts: Result[]; nextCursor: string | null; total: number }>(`/api/admin/quizzes/${id}/results${query}`);
+    setResults(data.attempts);
+    setResultsTotal(data.total);
+    setResultsPage(page);
+    setResultsCursors((previous) => {
+      const next = previous.slice(0, page);
+      next[page] = data.nextCursor;
+      return next;
+    });
+  };
+  const visibleResults = results
+    .filter((result) => resultsStatus === "all" || result.status === resultsStatus)
+    .filter((result) => `${result.candidateName} ${result.candidateEmail}`.toLowerCase().includes(resultsSearch.toLowerCase()))
+    .sort((a, b) => resultsSort === "score"
+      ? (b.percentage ?? -1) - (a.percentage ?? -1)
+      : String(b.startAt || b.createdAt || "").localeCompare(String(a.startAt || a.createdAt || "")));
+  const showAttempt = async (attempt: Result) => {
+    setDetailFor(detailFor === attempt.id ? null : attempt.id);
+    if (activityEvents[attempt.id]) return;
+    try {
+      const events = await request<Array<{ id: string; type: string; at: string }>>(`/api/admin/attempts/${attempt.id}/events`);
+      setActivityEvents((previous) => ({ ...previous, [attempt.id]: events }));
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Activity could not be loaded"); }
+  };
+  const gradeShortAnswers = async (attemptId: string) => {
+    try {
+      const rawGrades = manualGrades[attemptId] || {};
+      await request(`/api/admin/attempts/${attemptId}/grade`, {
+        method: "POST",
+        body: JSON.stringify({ grades: Object.fromEntries(Object.entries(rawGrades).map(([id, points]) => [id, Number(points)])) }),
+      });
+      if (resultsFor) await showResults(resultsFor);
+      setNotice("Manual grades saved.");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Grades could not be saved"); }
+  };
+  const releaseResults = async (quizId: string) => {
+    if (!window.confirm("Release completed scores to participants for this quiz?")) return;
+    try {
+      const result = await request<{ released: number }>(`/api/admin/quizzes/${quizId}/release-results`, { method: "POST" });
+      setNotice(`Scores released to ${result.released} submitted participant(s).`);
+      await loadResults(quizId, resultsCursors[resultsPage - 1] || null, resultsPage);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Scores could not be released"); }
+  };
+
+  if (!authenticated) return (
+    <main className="admin-container"><section className="admin-card admin-login">
+      <p className="admin-kicker">ASSESSMENT WORKSPACE</p><h1>Administrator sign in</h1>
+      <p>Manage quizzes, candidates, and results in one place.</p>
+      <form className="admin-form" onSubmit={(event) => void login(event)}>
+        <label>Admin password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required /></label>
+        {error && <p className="admin-error" role="alert">{error}</p>}
+        <button className="admin-primary" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
+      </form>
+    </section></main>
+  );
+
+  if (selected) {
+    const update = <K extends keyof Quiz>(key: K, value: Quiz[K]) => setSelected({ ...selected, [key]: value });
+    const updateQuestion = (index: number, patch: Partial<Question>) => {
+      const questions = [...selected.questions];
+      questions[index] = { ...questions[index], ...patch };
+      update("questions", questions);
+    };
+    const link = `${window.location.origin}/quiz/${selected.id}`;
+    return (
+      <main className="admin-container admin-wide"><section className="admin-card quiz-editor">
+        <header className="admin-heading"><div><p className="admin-kicker">QUIZ BUILDER</p><h1>{selected.title}</h1></div><button className="admin-secondary" onClick={() => { setSelected(null); void loadQuizzes(); }}>Back to dashboard</button></header>
+        {error && <p className="admin-error" role="alert">{error}</p>}{notice && <p className="admin-success">{notice}</p>}
+        <div className="editor-grid">
+          <label>Quiz title<input value={selected.title} onChange={(e) => update("title", e.target.value)} /></label>
+          <label>Duration (minutes)<input type="number" min="1" value={selected.durationSeconds / 60} onChange={(e) => update("durationSeconds", Math.max(60, Number(e.target.value) * 60))} /></label>
+          <label className="editor-span">Description<textarea rows={2} value={selected.description} onChange={(e) => update("description", e.target.value)} /></label>
+          <label className="editor-span">Candidate instructions<textarea rows={3} value={selected.instructions} onChange={(e) => update("instructions", e.target.value)} /></label>
+          <label>Opens at<input type="datetime-local" value={localInput(selected.settings.startAt)} onChange={(e) => update("settings", { ...selected.settings, startAt: inputISO(e.target.value) })} /></label>
+          <label>Deadline<input type="datetime-local" value={localInput(selected.settings.deadline)} onChange={(e) => update("settings", { ...selected.settings, deadline: inputISO(e.target.value) })} /></label>
+          <label>Access<select value={selected.settings.access} onChange={(e) => update("settings", { ...selected.settings, access: e.target.value as "public" | "restricted" })}><option value="public">Anyone with link</option><option value="restricted">Approved emails only</option></select></label>
+          <label className="editor-span">Approved emails (comma or newline separated)<textarea rows={2} value={selected.settings.approvedEmails.join(", ")} onChange={(e) => update("settings", { ...selected.settings, approvedEmails: e.target.value.split(/[,\n]/) })} /></label>
+        </div>
+        <div className="settings-list">
+          {([
+            ["randomizeQuestions", "Randomize question order"],
+            ["randomizeOptions", "Randomize answer options"],
+            ["allowBackNavigation", "Allow revisiting previous questions"],
+            ["releaseResults", "Release scores after submission"],
+            ["allowMultipleAttempts", "Allow multiple attempts"],
+          ] as const).map(([key, label]) => (
+            <label key={key}><input type="checkbox" checked={selected.settings[key]} onChange={(e) => update("settings", { ...selected.settings, [key]: e.target.checked })} />{label}</label>
+          ))}
+        </div>
+        <div className="section-title"><div><p className="admin-kicker">QUESTION BANK</p><h2>Questions ({selected.questions.length})</h2></div><div><button className="admin-secondary" onClick={() => setPreview(!preview)}>{preview ? "Close preview" : "Preview quiz"}</button> <button className="admin-primary" onClick={() => update("questions", [...selected.questions, blankQuestion()])}>＋ Add question</button></div></div>
+        {preview && <section className="candidate-preview"><p className="admin-kicker">CANDIDATE PREVIEW</p><h2>{selected.title}</h2><p>{selected.description}</p><p>{Math.ceil(selected.durationSeconds / 60)} minutes · {selected.questions.length} questions</p>{selected.questions.map((question, index) => <article className="candidate-question" key={question.id}><small>Question {index + 1} · {question.points} points</small><h3>{question.prompt || "Question text will appear here"}</h3>{question.type === "short" ? <textarea disabled placeholder="Candidate answer" /> : question.options.map((option) => <label className="candidate-option" key={option.id}><input disabled type={question.type === "multiple" ? "checkbox" : "radio"} /><span>{option.text || "Answer option"}</span></label>)}</article>)}</section>}
+        {selected.questions.map((question, index) => (
+          <article className="question-editor" key={question.id}>
+            <div className="question-top"><strong>Question {index + 1}</strong><div><button className="text-button" disabled={index === 0} onClick={() => { const q = [...selected.questions]; [q[index - 1], q[index]] = [q[index], q[index - 1]]; update("questions", q); }}>Move up</button><button className="text-button" disabled={index === selected.questions.length - 1} onClick={() => { const q = [...selected.questions]; [q[index + 1], q[index]] = [q[index], q[index + 1]]; update("questions", q); }}>Move down</button><button className="text-button" onClick={() => update("questions", [...selected.questions.slice(0, index + 1), { ...question, id: crypto.randomUUID(), options: question.options.map((o) => ({ ...o, id: crypto.randomUUID() })) }, ...selected.questions.slice(index + 1)])}>Duplicate</button><button className="text-button danger-text" onClick={() => update("questions", selected.questions.filter((q) => q.id !== question.id))}>Delete</button></div></div>
+            <label>Question text<textarea value={question.prompt} onChange={(e) => updateQuestion(index, { prompt: e.target.value })} rows={2} /></label>
+            <div className="editor-grid"><label>Question type<select value={question.type} onChange={(e) => { const replacement = blankQuestion(e.target.value as QuestionType); updateQuestion(index, { type: replacement.type, options: replacement.options, correctOptionIds: [], correctAnswer: "" }); }}><option value="single">Multiple choice</option><option value="multiple">Multiple select</option><option value="boolean">True or false</option><option value="short">Short answer (manual grading)</option></select></label><label>Points<input type="number" min="0" value={question.points} onChange={(e) => updateQuestion(index, { points: Number(e.target.value) })} /></label></div>
+            {question.type !== "short" && <div className="option-list"><strong>Answer options — mark correct answer(s)</strong>{question.options.map((option, optionIndex) => <div className="option-row" key={option.id}><input aria-label={`Correct option ${optionIndex + 1}`} type={question.type === "multiple" ? "checkbox" : "radio"} name={`correct-${question.id}`} checked={question.correctOptionIds.includes(option.id)} onChange={(e) => updateQuestion(index, { correctOptionIds: question.type === "multiple" ? (e.target.checked ? [...question.correctOptionIds, option.id] : question.correctOptionIds.filter((id) => id !== option.id)) : [option.id] })} /><input value={option.text} placeholder={`Option ${optionIndex + 1}`} onChange={(e) => updateQuestion(index, { options: question.options.map((o) => o.id === option.id ? { ...o, text: e.target.value } : o) })} /><button className="text-button danger-text" onClick={() => updateQuestion(index, { options: question.options.filter((o) => o.id !== option.id), correctOptionIds: question.correctOptionIds.filter((id) => id !== option.id) })}>Remove</button></div>)}{question.type !== "boolean" && <button className="text-button" onClick={() => updateQuestion(index, { options: [...question.options, { id: crypto.randomUUID(), text: "" }] })}>＋ Add option</button>}</div>}
+            {question.type === "short" && <p className="admin-note">Responses to this question will be flagged for manual grading.</p>}
+          </article>
+        ))}
+        <footer className="editor-actions"><button className="admin-secondary" disabled={busy} onClick={() => void saveQuiz()}>Save draft</button><button className="admin-primary" disabled={busy} onClick={() => void saveQuiz(true)}>Publish quiz</button></footer>
+        {selected.status === "published" && <div className="generated-link"><strong>Shareable participant link</strong><input readOnly value={link} /><button className="admin-secondary" onClick={() => void navigator.clipboard.writeText(link)}>Copy link</button></div>}
+      </section></main>
+    );
+  }
+
+  return (
+    <main className="admin-container admin-wide"><section className="admin-card dashboard">
+      <header className="admin-heading"><div><p className="admin-kicker">ASSESSMENT WORKSPACE</p><h1>Quiz dashboard</h1><p>Create, publish, and review assessments.</p></div><button className="admin-secondary" onClick={async () => { await request("/api/admin/logout", { method: "POST" }); setAuthenticated(false); }}>Sign out</button></header>
+      {error && <p className="admin-error" role="alert">{error}</p>}{notice && <p className="admin-success">{notice}</p>}
+      <div className="dashboard-stats"><div><span>Total quizzes</span><strong>{quizzes.length}</strong></div><div><span>Published</span><strong>{quizzes.filter((q) => q.status === "published" && !isCompletedQuiz(q, now)).length}</strong></div><div><span>Completed</span><strong>{quizzes.filter((q) => isCompletedQuiz(q, now)).length}</strong></div><div><span>Candidate attempts</span><strong>{quizzes.reduce((sum, quiz) => sum + (quiz.participantCount || 0), 0)}</strong></div></div>
+      <div className="section-title"><div><h2>Your quizzes</h2><p>Draft, published, and completed assessments</p></div><button className="admin-primary" onClick={() => void createQuiz()} disabled={busy}>＋ Create quiz</button></div>
+      {quizzes.length === 0 ? <div className="empty-state"><h3>Your quiz library starts here</h3><p>Create your first assessment and add questions without changing code.</p><button className="admin-primary" onClick={() => void createQuiz()}>Create your first quiz</button></div> : <div className="quiz-list">{quizzes.map((quiz) => <article className="quiz-card" key={quiz.id}><div className="quiz-card-main"><span className={`status-pill status-${quiz.status}`}>{quiz.status}</span><h3>{quiz.title}</h3><p>{quiz.description || "No description yet"}</p><small>{quiz.questions.length} questions · {Math.round(quiz.durationSeconds / 60)} min · {quiz.participantCount || 0} attempts</small></div>                                    <div className="quiz-card-actions">{quiz.status !== "published" && <button className="admin-secondary" onClick={() => setSelected(quiz)}>Edit</button>}{quiz.status === "published" && <span className={`status-pill ${isCompletedQuiz(quiz, now) ? "status-draft" : "status-published"}`}>{isCompletedQuiz(quiz, now) ? "completed" : "published"}</span>}{quiz.status === "published" && <button className="admin-secondary" onClick={() => void unpublishQuiz(quiz.id)}>Unpublish</button>}{quiz.status === "published" && <button className="admin-secondary" onClick={() => void copyText(`${window.location.origin}/quiz/${quiz.id}`, "Participant link")}>Copy participant link</button>}<button className="admin-secondary" onClick={() => void duplicateQuiz(quiz.id)}>Duplicate</button><button className="admin-secondary" onClick={() => void showResults(quiz.id)}>Results</button>{quiz.status !== "published" && <button className="text-button danger-text" onClick={() => void deleteQuiz(quiz.id)}>Delete</button>}</div></article>)}</div>}
+      {resultsFor && <section className="results-panel"><div className="section-title"><h2>Participant results · {resultsTotal}</h2><div className="result-actions"><button className="admin-secondary" onClick={() => void releaseResults(resultsFor)}>Release scores</button><a className="admin-secondary" href={`/api/admin/quizzes/${resultsFor}/export.csv`}>Export CSV</a><button className="text-button" onClick={() => setResultsFor(null)}>Close</button></div></div><div className="result-filters"><input placeholder="Filter this page by name or email" value={resultsSearch} onChange={(e) => setResultsSearch(e.target.value)} /><select value={resultsStatus} onChange={(e) => setResultsStatus(e.target.value)}><option value="all">All statuses</option><option value="in_progress">In progress</option><option value="submitted">Submitted</option></select><select value={resultsSort} onChange={(e) => setResultsSort(e.target.value)}><option value="date">Newest first</option><option value="score">Highest score first</option></select><button className="admin-secondary" disabled={resultsPage <= 1} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage - 2] || null, resultsPage - 1)}>Previous</button><span>Page {resultsPage} of {Math.max(1, Math.ceil(resultsTotal / 50))}</span><button className="admin-secondary" disabled={!resultsCursors[resultsPage]} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage] || null, resultsPage + 1)}>Next</button></div>{results.length ? <div className="results-table-wrap"><table><thead><tr><th>Candidate</th><th>Status</th><th>Score</th><th>Started</th><th>Submitted</th><th>Submission</th><th>Review</th></tr></thead><tbody>{visibleResults.map((result) => <tr key={result.id}><td>{result.candidateName}<small>{result.candidateEmail}</small></td><td>{result.completionStatus || result.status}</td><td>{result.score ?? "Needs grading"}{result.percentage !== undefined ? ` (${result.percentage}%)` : ""}</td><td>{result.startAt ? new Date(result.startAt).toLocaleString() : "—"}</td><td>{result.submittedAt ? new Date(result.submittedAt).toLocaleString() : "—"}</td><td>{result.submissionType === "automatic" ? "Auto (time expired)" : result.submissionType || "—"}</td><td><button className="text-button" onClick={() => void showAttempt(result)}>Review answers & activity</button></td></tr>)}</tbody></table>
+        {results.filter((result) => result.id === detailFor).map((result) => <article className="attempt-review" key={result.id}><div className="section-title"><h3>{result.candidateName} · {result.candidateEmail}</h3><span>{result.activityCounts ? Object.entries(result.activityCounts).map(([type, count]) => `${type.replaceAll("_", " ")} ${count}`).join(" · ") : ""}</span></div><h4>Answers</h4>{result.questionsSnapshot?.map((question) => { const grade = result.gradedAnswers?.[question.id]; const correctAnswer = question.options.filter((option) => question.correctOptionIds?.includes(option.id)).map((option) => option.text).join(", "); return <div className="review-answer" key={question.id}><strong>{question.prompt} ({question.points} pts)</strong><p>Answer: {Array.isArray(grade?.answer) ? grade.answer.map((id) => question.options.find((option) => option.id === id)?.text || id).join(", ") : question.options.find((option) => option.id === grade?.answer)?.text || grade?.answer || "No answer"}</p>{question.type !== "short" && <p>Correct answer: {correctAnswer}</p>}{grade?.status === "needs_manual_grading" && <label>Manual points (max {question.points})<input type="number" min="0" max={question.points} value={manualGrades[result.id]?.[question.id] || ""} onChange={(e) => setManualGrades((previous) => ({ ...previous, [result.id]: { ...previous[result.id], [question.id]: e.target.value } }))} /></label>}<small>{grade?.status === "needs_manual_grading" ? "Needs manual grading" : `${grade?.points ?? 0} / ${question.points} points${grade?.correct === undefined ? "" : grade.correct ? " · correct" : " · incorrect"}`}</small></div>; })}<button className="admin-primary" onClick={() => void gradeShortAnswers(result.id)}>Save manual grades</button><h4>Activity timeline</h4><ol>{(activityEvents[result.id] || []).map((event) => <li key={event.id}>{event.type.replaceAll("_", " ")} · {new Date(event.at).toLocaleString()}</li>)}</ol></article>)}
+      </div> : <p>No candidate attempts yet.</p>}</section>}
+    </section></main>
+  );
+}
