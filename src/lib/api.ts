@@ -97,19 +97,28 @@ async function ensureSignedIn(candidate = false) {
 
 async function isAdmin() {
   const user = await ensureSignedIn();
-  let snapshot;
   try {
-    snapshot = await getDoc(adminRef(user.uid));
+    const snapshot = await getDoc(adminRef(user.uid));
+    return snapshot.exists() && snapshot.data().role === "admin";
   } catch (reason) {
     if (isPermissionDenied(reason)) {
-      throw new Error(
-        `Firestore denied access to admins/${user.uid} in Firebase project ${auth.app.options.projectId}. Publish the current Firestore rules for that project, then retry.`,
-        { cause: reason },
-      );
+      await user.getIdToken(true);
+      await new Promise((resolve) => window.setTimeout(resolve, 350));
+      try {
+        const snapshot = await getDoc(adminRef(user.uid));
+        return snapshot.exists() && snapshot.data().role === "admin";
+      } catch (retryReason) {
+        if (isPermissionDenied(retryReason)) {
+          throw new Error(
+            `Firestore denied access to admins/${user.uid} in Firebase project ${auth.app.options.projectId}. Confirm the current Firestore rules are deployed and the admin document has role set to admin.`,
+            { cause: retryReason },
+          );
+        }
+        throw retryReason;
+      }
     }
     throw reason;
   }
-  return snapshot.exists() && snapshot.data().role === "admin";
 }
 
 async function requireAdmin() {
