@@ -114,7 +114,6 @@ export default function AdminPage() {
         } catch (reason) {
           setAuthenticated(false);
           setError(reason instanceof Error ? reason.message : "Admin account could not be verified");
-          await signOut(auth);
         } finally {
           setAuthReady(true);
         }
@@ -138,7 +137,6 @@ export default function AdminPage() {
       setAuthenticated(true);
       await loadQuizzes();
     } catch (reason) {
-      if (auth.currentUser) await signOut(auth);
       setError(reason instanceof Error ? reason.message : "Sign in failed");
     }
     finally { setBusy(false); }

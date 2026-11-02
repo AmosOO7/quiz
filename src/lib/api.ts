@@ -102,7 +102,10 @@ async function isAdmin() {
     snapshot = await getDoc(adminRef(user.uid));
   } catch (reason) {
     if (isPermissionDenied(reason)) {
-      throw new Error("Firestore denied access to your admin record. Deploy the current Firestore rules, then confirm admins/{your Firebase UID} has role set to admin.", { cause: reason });
+      throw new Error(
+        `Firestore denied access to admins/${user.uid} in Firebase project ${auth.app.options.projectId}. Publish the current Firestore rules for that project, then retry.`,
+        { cause: reason },
+      );
     }
     throw reason;
   }
