@@ -64,6 +64,10 @@ const adminRef = (uid: string) => doc(firestore, "admins", uid);
 const quizRef = (id: string) => doc(firestore, "quizzes", id);
 const keyRef = (id: string) => doc(firestore, "quizKeys", id);
 const attemptRef = (id: string) => doc(firestore, "quizAttempts", id);
+const localDraftKey = (id: string) => `quiz-draft:${id}`;
+const localAnswersKey = (id: string) => `quiz-answers:${id}`;
+const localEventsKey = (id: string) => `quiz-events:${id}`;
+const quizCache = new Map<string, JsonRecord>();
 const isRecord = (value: unknown): value is JsonRecord =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const normalizedEmail = (value: unknown) => String(value || "").trim().toLowerCase();
@@ -179,13 +183,17 @@ async function adminQuiz(id: string): Promise<JsonRecord> {
 }
 
 async function candidateQuiz(id: string): Promise<JsonRecord> {
+  const cached = quizCache.get(id);
+  if (cached) return cached;
   const snapshot = await getDoc(quizRef(id));
   if (!snapshot.exists() || snapshot.data().status !== "published" || snapshot.data().publicData !== true)
     throw new Error("Quiz link is invalid or unavailable");
   const quiz = snapshot.data() as JsonRecord;
   if (quiz.settings?.startAt && Date.now() < Date.parse(quiz.settings.startAt))
     throw new Error("This quiz has not opened yet");
-  return publicQuiz(snapshot.id, quiz);
+  const result = publicQuiz(snapshot.id, quiz);
+  quizCache.set(id, result);
+  return result;
 }
 
 async function scoringQuestions(quizId: string, snapshotQuestions: JsonRecord[]) {
@@ -469,14 +477,11 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const pageDocs = pageSnapshot.docs;
       const records = await Promise.all(pageDocs.map(async (item) => {
         const attempt = item.data();
-        const [allQuestions, eventSnapshot] = await Promise.all([
-          scoringQuestions(id, attempt.questionsSnapshot || []),
-          getDocs(query(collection(attemptRef(item.id), "events"), limit(1000))),
-        ]);
+        const allQuestions = await scoringQuestions(id, attempt.questionsSnapshot || []);
         const grade = calculateScore(allQuestions, attempt.answers || {}, attempt.manualGrades || {});
         const activityCounts: Record<string, number> = {};
-        eventSnapshot.docs.forEach((event) => {
-          const type = String(event.data().type || "");
+        (attempt.events || []).forEach((event: JsonRecord) => {
+          const type = String(event.type || "");
           activityCounts[type] = (activityCounts[type] || 0) + 1;
         });
         return {
@@ -513,8 +518,9 @@ async function route(path: string, init: RequestInit): Promise<Response> {
     const id = apiParts[2];
     const action = apiParts[3];
     if (action === "events" && method === "GET") {
-      const events = await getDocs(query(collection(attemptRef(id), "events"), orderBy("at", "asc"), limit(1000)));
-      return responseJson(events.docs.map((item) => ({ id: item.id, ...item.data() })));
+      const snapshot = await getDoc(attemptRef(id));
+      if (!snapshot.exists()) return responseJson({ error: "Attempt not found" }, 404);
+      return responseJson(snapshot.data().events || []);
     }
     if (action === "grade" && method === "POST") {
       const ref = attemptRef(id);
@@ -555,8 +561,20 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       try {
         snapshot = await getDoc(attemptRef(resumeToken));
       } catch (reason) {
-        if (isPermissionDenied(reason)) return responseJson({ attempt: null });
-        throw reason;
+        if (!isPermissionDenied(reason)) throw reason;
+        const draft = localStorage.getItem(localDraftKey(resumeToken));
+        if (!draft) return responseJson({ attempt: null });
+        const restored = JSON.parse(draft) as JsonRecord;
+        if (restored.ownerUid !== user.uid || restored.quizId !== id || restored.candidateEmail !== email)
+          return responseJson({ attempt: null });
+        const attempt = { ...restored };
+        delete attempt.questionsSnapshot;
+        delete attempt.ownerUid;
+        return responseJson({
+          attempt,
+          answers: restored.answers || {},
+          questions: restored.questionsSnapshot || [],
+        });
       }
       if (!snapshot.exists() || snapshot.data().ownerUid !== user.uid ||
           snapshot.data().quizId !== id || snapshot.data().candidateEmail !== email)
@@ -615,8 +633,11 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         answers: {},
         activityCounts: { tab_switch: 0, focus_loss: 0, fullscreen_exit: 0, refresh: 0, online: 0, offline: 0 },
       };
-      await setDoc(ref, attempt);
-      return responseJson({ attempt: { id: ref.id, ...attempt }, resumeToken, questions: orderedQuestions }, 201);
+      const localAttempt = { id: ref.id, ...attempt };
+      localStorage.setItem(localDraftKey(ref.id), JSON.stringify(localAttempt));
+      localStorage.setItem(localAnswersKey(ref.id), JSON.stringify({}));
+      localStorage.setItem(localEventsKey(ref.id), JSON.stringify([]));
+      return responseJson({ attempt: localAttempt, resumeToken, questions: orderedQuestions }, 201);
     }
   }
 
@@ -624,6 +645,82 @@ async function route(path: string, init: RequestInit): Promise<Response> {
     const user = await ensureSignedIn(true);
     const id = apiParts[1];
     const ref = attemptRef(id);
+    const action = apiParts[2];
+    if (action === "answers" && method === "PUT") {
+      const draftText = localStorage.getItem(localDraftKey(id));
+      if (!draftText) return responseJson({ error: "Local quiz draft is missing; return to the quiz page on this device." }, 404);
+      const draft = JSON.parse(draftText) as JsonRecord;
+      if (draft.ownerUid !== user.uid || draft.status !== "in_progress")
+        return responseJson({ error: "This quiz draft is not active for the current candidate" }, 403);
+      const answers = isRecord(body.answers) ? body.answers : {};
+      draft.answers = answers;
+      localStorage.setItem(localAnswersKey(id), JSON.stringify(answers));
+      localStorage.setItem(localDraftKey(id), JSON.stringify(draft));
+      return responseJson({ ok: true, localOnly: true });
+    }
+    if (action === "events" && method === "POST") {
+      const draftText = localStorage.getItem(localDraftKey(id));
+      if (!draftText) return responseJson({ error: "Local quiz draft is missing; return to the quiz page on this device." }, 404);
+      const draft = JSON.parse(draftText) as JsonRecord;
+      if (draft.ownerUid !== user.uid || draft.status !== "in_progress")
+        return responseJson({ error: "This quiz draft is not active for the current candidate" }, 403);
+      const type = String(body.type || "");
+      if (!["tab_switch", "focus_loss", "fullscreen_exit", "refresh", "online", "offline"].includes(type))
+        return responseJson({ error: "Invalid activity event" }, 400);
+      const events = JSON.parse(localStorage.getItem(localEventsKey(id)) || "[]") as JsonRecord[];
+      if (events.length < 1000) events.push({ type, at: new Date().toISOString() });
+      localStorage.setItem(localEventsKey(id), JSON.stringify(events));
+      draft.events = events;
+      localStorage.setItem(localDraftKey(id), JSON.stringify(draft));
+      return responseJson({ ok: true, localOnly: true });
+    }
+    if (action === "submit" && method === "POST") {
+      let existing;
+      try {
+        existing = await getDoc(ref);
+      } catch (reason) {
+        if (!isPermissionDenied(reason)) throw reason;
+      }
+      if (existing?.exists()) {
+        const savedAttempt = existing.data();
+        if (savedAttempt.ownerUid !== user.uid)
+          return responseJson({ error: "This attempt belongs to another candidate" }, 403);
+        if (savedAttempt.status === "submitted")
+          return responseJson({ attempt: { id, ...savedAttempt } });
+        return responseJson({ error: "This attempt was started by an earlier app version; reload and resume it before submitting." }, 409);
+      }
+      const draftText = localStorage.getItem(localDraftKey(id));
+      if (!draftText) return responseJson({ error: "Local quiz draft is missing; return to the quiz page on this device." }, 404);
+      const draft = JSON.parse(draftText) as JsonRecord;
+      if (draft.ownerUid !== user.uid || draft.status !== "in_progress" || draft.quizId === undefined)
+        return responseJson({ error: "This quiz draft is not active for the current candidate" }, 403);
+      const answers = isRecord(body.answers)
+        ? body.answers
+        : JSON.parse(localStorage.getItem(localAnswersKey(id)) || JSON.stringify(draft.answers || {}));
+      const events = JSON.parse(localStorage.getItem(localEventsKey(id)) || JSON.stringify(draft.events || [])) as JsonRecord[];
+      const type = Date.now() >= Date.parse(String(draft.endAt))
+        ? "automatic"
+        : body.type === "automatic" ? "automatic" : "manual";
+      const submittedAt = new Date().toISOString();
+      const finalAttempt = {
+        ...draft,
+        status: "submitted",
+        submittedAt,
+        submissionType: type,
+        answers,
+        events,
+      };
+      delete finalAttempt.id;
+      if (new TextEncoder().encode(JSON.stringify(finalAttempt)).byteLength > 900_000)
+        return responseJson({ error: "This attempt is too large to submit. Contact the administrator before closing this page." }, 413);
+      await setDoc(ref, finalAttempt);
+      localStorage.removeItem(localDraftKey(id));
+      localStorage.removeItem(localAnswersKey(id));
+      localStorage.removeItem(localEventsKey(id));
+      const publicAttempt = { ...finalAttempt };
+      delete publicAttempt.ownerUid;
+      return responseJson({ attempt: { id, ...publicAttempt } });
+    }
     const snapshot = await getDoc(ref);
     if (!snapshot.exists() || snapshot.data().ownerUid !== user.uid)
       return responseJson({ error: "Attempt not found" }, 404);
@@ -631,7 +728,6 @@ async function route(path: string, init: RequestInit): Promise<Response> {
     const current = initial.status === "in_progress" && Date.now() >= Date.parse(initial.endAt)
       ? await finalizeAttempt(id, "automatic")
       : { id, ...initial };
-    const action = apiParts[2];
     if (!action && method === "GET") {
       return responseJson({
         attempt: Object.fromEntries(Object.entries(current).filter(([key]) => !["questionsSnapshot", "answers", "ownerUid"].includes(key))),

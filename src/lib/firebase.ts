@@ -9,7 +9,7 @@ const firebaseConfig = {
 };
 
 if (Object.values(firebaseConfig).some((value) => !value)) {
-  throw new Error("Firebase web app configuration is missing. Set the VITE_FIREBASE_* variables in Netlify.");
+  throw new Error("Firebase web app configuration is missing. Set the VITE_FIREBASE_* variables in .env.local or Netlify.");
 }
 
 const app = getApps().length

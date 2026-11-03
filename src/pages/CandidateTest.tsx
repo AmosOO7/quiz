@@ -12,6 +12,7 @@ interface Quiz {
 interface Attempt {
   id: string; status: string; startAt: string; endAt: string;
   submittedAt: string | null; submissionType: string | null;
+  quizId?: string; candidateEmail?: string; candidateName?: string;
   score?: number; possibleScore?: number; percentage?: number;
   completionStatus?: string;
 }
@@ -35,6 +36,10 @@ const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const sessionKey = (quizId: string, email: string) => `quiz-session:${quizId}:${email.toLowerCase()}`;
 const answersKey = (attemptId: string) => `quiz-answers:${attemptId}`;
 const eventsKey = (attemptId: string) => `quiz-events:${attemptId}`;
+const stableToken = async (value: string) => {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+};
 
 export default function CandidateTest({ quizId }: Props) {
   const [quiz, setQuiz] = useState<Quiz | null>(null);
@@ -81,7 +86,7 @@ export default function CandidateTest({ quizId }: Props) {
       });
       if (revision === saveRevision.current) setSaved(true);
     }).catch(() => {
-      setWarning("Connection interrupted. Your latest answers are saved on this device and will sync when connection returns.");
+      setWarning("Your answers are saved on this device and will be uploaded together when you submit.");
     });
     await saveQueue.current;
   }, [attempt, resumeToken]);
@@ -146,7 +151,7 @@ export default function CandidateTest({ quizId }: Props) {
         if (local) await saveAnswers(JSON.parse(local));
       })();
     };
-    const onOffline = () => { record("offline"); setWarning("You are offline. Answers will sync when you reconnect."); };
+    const onOffline = () => { record("offline"); setWarning("You are offline. Your answers remain saved on this device and will upload when you submit after reconnecting."); };
     const onPageHide = () => record("refresh");
     document.addEventListener("visibilitychange", onVisibility);
     document.addEventListener("fullscreenchange", onFullscreen);
@@ -178,7 +183,9 @@ export default function CandidateTest({ quizId }: Props) {
       const key = sessionKey(quizId, normalizedEmail);
       let token = localStorage.getItem(key) || "";
       if (!token) {
-        token = `${crypto.randomUUID()}${crypto.randomUUID()}`;
+        token = quiz.settings.allowMultipleAttempts
+          ? `${crypto.randomUUID()}${crypto.randomUUID()}`
+          : await stableToken(`${quizId}:${normalizedEmail}`);
         localStorage.setItem(key, token);
       }
       let existing: { attempt: Attempt | null; answers?: Record<string, string | string[]>; questions?: Question[] } = { attempt: null };
@@ -245,8 +252,8 @@ export default function CandidateTest({ quizId }: Props) {
       <h1>{quiz.title}</h1><p className="candidate-description">{quiz.description}</p>
       <div className="quiz-meta"><span>◷ {Math.ceil(quiz.durationSeconds / 60)} minutes</span><span>▤ {quiz.questions.length} questions</span></div>
       {quiz.instructions && <div className="instruction-copy">{quiz.instructions}</div>}
-      <ul className="candidate-rules"><li>Use a laptop or desktop browser for the best experience.</li><li>The timer begins when you start and the attempt is saved as you answer.</li><li>When time expires, saved answers are automatically submitted and the quiz locks.</li><li>Tab changes and window/full-screen interruptions may be recorded as signals, not proof of misconduct.</li><li>We record your identity, answers, start/submission times, and browser-visible activity events for assessment review.</li></ul>
-      <p className="admin-note">The timer and automatic submission run in this browser. If you lose your connection, the attempt can only be finalized after you reconnect; timing and scores are not independently verified by a server.</p>
+      <ul className="candidate-rules"><li>Use a laptop or desktop browser for the best experience.</li><li>The timer begins when you start. Answers are saved in this browser and uploaded together on submission.</li><li>When time expires, locally saved answers are automatically submitted and the quiz locks.</li><li>Tab changes and window/full-screen interruptions may be recorded as signals, not proof of misconduct.</li><li>We record your identity, answers, start/submission times, and browser-visible activity events for assessment review.</li></ul>
+      <p className="admin-note">Answers and activity are saved on this device during the quiz and uploaded together when you submit. Keep this browser open and do not clear its site data before submitting. If you lose internet at submission, reconnect and submit again; timing and scores are not independently verified by a server.</p>
       <div className="identity-grid"><label>Full name<input autoComplete="name" maxLength={120} value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder="Your full name" /></label><label>Email address<input type="email" autoComplete="email" maxLength={254} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" /></label></div>
       <p className="admin-note">Enter the same email used to register. Your email identifies this quiz attempt.</p>
       <label className="consent-check"><input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} /><span>I understand the activity and answer data described above will be recorded for assessment review.</span></label>
@@ -288,7 +295,7 @@ function QuizTaking(props: {
   const question = questions[currentIndex];
   return (
     <main className="taking-shell">
-      <header className="taking-header"><a className="brand-mark" href="/">ASSESSMENT PLATFORM</a><div className="timer-bar"><span>TIME REMAINING</span><strong>{formatTime(remaining)}</strong></div><span className="save-state">{saved ? "✓ Saved" : "Saving…"}</span></header>
+      <header className="taking-header"><a className="brand-mark" href="/">ASSESSMENT PLATFORM</a><div className="timer-bar"><span>TIME REMAINING</span><strong>{formatTime(remaining)}</strong></div><span className="save-state">{saved ? "✓ Saved on device" : "Saving…"}</span></header>
       {warning && <div className="test-warning" role="status">{warning}</div>}
       <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
       <section className="taking-content"><div className="taking-title"><p className="admin-kicker">{quiz.title}</p><h1>Question {currentIndex + 1} <span>of {questions.length}</span></h1></div>

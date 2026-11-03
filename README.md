@@ -12,8 +12,18 @@ npm install
 npm run dev
 ```
 
-The Firebase web app configuration for project `quiz-8ffe0` is included in
-the app. No local or Netlify environment variables are required.
+Create a `.env.local` file in the project root with the Firebase web app
+configuration from Firebase Console → Project settings → General → Your apps:
+
+```dotenv
+VITE_FIREBASE_API_KEY=your-web-api-key
+VITE_FIREBASE_AUTH_DOMAIN=your-project.firebaseapp.com
+VITE_FIREBASE_PROJECT_ID=your-project-id
+VITE_FIREBASE_APP_ID=your-web-app-id
+```
+
+These are public browser configuration values, not service-account
+credentials. Do not commit the local environment file.
 
 ## Firebase setup
 
@@ -44,10 +54,13 @@ In Firebase Console for project `quiz-8ffe0`:
 
 Quiz public content is kept separate from answer keys: published quiz records
 omit correct answers, and `quizKeys` is only readable by the configured admin.
-Candidates can read/write only their own attempt records and activity events.
-Admin records are manually provisioned in Firestore Console because a
-browser-only Firebase app has no trusted server to securely choose its first
-administrator.
+Candidates keep answers and the timestamped activity log in browser storage
+while taking the quiz. On submission, the candidate creates one Firestore
+attempt document containing the answers, question snapshot, and activity log.
+No in-progress attempt appears in the admin dashboard; there is no per-answer
+or per-event Firestore write. Admin records are manually provisioned in
+Firestore Console because a browser-only Firebase app has no trusted server to
+securely choose its first administrator.
 
 On the first admin dashboard load, legacy quiz documents are migrated so
 correct answers are moved into admin-only `quizKeys` documents before their
@@ -58,8 +71,8 @@ existing quiz links.
 ## Publish on Netlify
 
 Connect this repository to Netlify. Use build command `npm run build` and
-publish directory `dist` (configured in `netlify.toml`). Set these Firebase
-web-app configuration values in the Netlify site environment:
+publish directory `dist` (configured in `netlify.toml`). Set these required
+Firebase web-app configuration values in the Netlify site environment:
 `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`,
 `VITE_FIREBASE_PROJECT_ID`, and `VITE_FIREBASE_APP_ID`. Find them in Firebase
 Console → Project settings → General → Your apps → Web app. No backend URL,
@@ -76,15 +89,25 @@ settings. Never put a Firebase service-account JSON or private key in Netlify.
 ## Important limits of the no-server setup
 
 The browser-only design can use Firebase's no-cost Spark plan, subject to
-Firebase quota limits. It does not provide trusted server execution:
+Firebase quota limits. With one final document per submitted participant, a
+3,000-candidate sitting creates about 3,000 attempt writes rather than writes
+for every answer and activity event. The client also reads the quiz and checks
+for an existing attempt; security-rule lookups and admin reporting add reads.
+This estimate is not a guarantee of total project usage or capacity. On Spark,
+requests can fail after a quota is reached. Blaze includes no-cost quotas but
+requires a billing account and can charge for usage above them.
+
+The browser-only design does not provide trusted server execution:
 
 - The countdown and automatic submission run in the candidate's browser. A
-  disconnected attempt is finalized when that browser reconnects; time,
-  device-clock, and submission state cannot be enforced while the browser is
-  offline or tampered with.
-- Candidate answers are saved to Firestore, but final scoring is calculated
-  in the admin browser when results are reviewed or released. It is not
-  server-validated.
+  draft and activity log exist only in that browser until final submission.
+  Clearing site data, changing devices, or losing that local draft loses the
+  unfinished attempt. A submission made while offline must be retried after
+  reconnecting. Time and submission state cannot be enforced while offline or
+  against a modified browser.
+- Candidate answers are uploaded together at submission. Final scoring is
+  calculated in the admin browser when results are reviewed or released; it is
+  not server-validated.
 - Anonymous Firebase identities protect attempts between ordinary browsers,
   but they are not proof of a participant's real-world identity. Email is
   collected for reporting and is not independently verified.

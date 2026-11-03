@@ -35,10 +35,21 @@ service cloud.firestore {
     match /quizAttempts/{attemptId} {
       allow create: if signedIn()
         && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.status == "in_progress"
+        && request.resource.data.status == "submitted"
+        && request.resource.data.keys().hasOnly([
+          "quizId", "quizTitle", "candidateName", "candidateEmail", "ownerUid",
+          "consentedAt", "status", "createdAt", "startAt", "endAt",
+          "submittedAt", "submissionType", "durationSeconds", "releaseResults",
+          "questionsSnapshot", "answers", "activityCounts", "events"
+        ])
         && !request.resource.data.keys().hasAny([
           "score", "possibleScore", "percentage", "manualGrades", "gradedAnswers"
-        ]);
+        ])
+        && request.resource.data.answers is map
+        && request.resource.data.questionsSnapshot is list
+        && request.resource.data.events is list
+        && request.resource.data.events.size() <= 1000
+        && request.resource.data.submissionType in ["manual", "automatic"];
       allow get: if isAdmin()
         || (signedIn() && resource.data.ownerUid == request.auth.uid);
       allow list: if isAdmin()
