@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { onAuthStateChanged, sendEmailVerification, signInWithEmailAndPassword, signOut } from "firebase/auth";
 import { apiFetch } from "../lib/api";
 import { auth } from "../lib/firebase";
@@ -67,6 +67,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export default function AdminPage() {
   const [now, setNow] = useState(0);
+  const loginInProgress = useRef(false);
+  const validatedAdminUid = useRef<string | null>(null);
   const [authenticated, setAuthenticated] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [email, setEmail] = useState("");
@@ -102,13 +104,19 @@ export default function AdminPage() {
     return onAuthStateChanged(auth, (user) => {
       void (async () => {
         if (!user) {
+          validatedAdminUid.current = null;
           setAuthenticated(false);
+          setAuthReady(true);
+          return;
+        }
+        if (loginInProgress.current || validatedAdminUid.current === user.uid) {
           setAuthReady(true);
           return;
         }
         try {
           await request<{ authenticated: boolean }>("/api/admin/session");
           setError("");
+          validatedAdminUid.current = user.uid;
           setAuthenticated(true);
           await loadQuizzes();
         } catch (reason) {
@@ -126,26 +134,35 @@ export default function AdminPage() {
 
   const login = async (event: React.FormEvent) => {
     event.preventDefault(); setBusy(true); setError("");
+    loginInProgress.current = true;
     try {
+      await auth.authStateReady();
       const credential = await signInWithEmailAndPassword(auth, email.trim(), password);
       if (!credential.user.emailVerified) {
         await sendEmailVerification(credential.user);
         await signOut(auth);
         throw new Error("Verify your admin email using the link we sent, then sign in again.");
       }
+      await credential.user.getIdToken(true);
       await request<{ authenticated: boolean }>("/api/admin/session");
-      setAuthenticated(true);
       await loadQuizzes();
+      validatedAdminUid.current = credential.user.uid;
+      setAuthenticated(true);
+      setError("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Sign in failed");
+    } finally {
+      loginInProgress.current = false;
+      setAuthReady(true);
+      setBusy(false);
     }
-    finally { setBusy(false); }
   };
 
   const logout = async () => {
     setBusy(true);
     try {
       await signOut(auth);
+      validatedAdminUid.current = null;
       setAuthenticated(false);
       setSelected(null);
     } catch (reason) {

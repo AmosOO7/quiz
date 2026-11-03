@@ -90,6 +90,7 @@ const publicQuiz = (id: string, value: JsonRecord) => {
 };
 
 async function ensureSignedIn(candidate = false) {
+  await auth.authStateReady();
   if (!auth.currentUser && candidate) await signInAnonymously(auth);
   if (!auth.currentUser) throw new Error("Sign in required");
   return auth.currentUser;
@@ -97,28 +98,25 @@ async function ensureSignedIn(candidate = false) {
 
 async function isAdmin() {
   const user = await ensureSignedIn();
-  try {
-    const snapshot = await getDoc(adminRef(user.uid));
-    return snapshot.exists() && snapshot.data().role === "admin";
-  } catch (reason) {
-    if (isPermissionDenied(reason)) {
-      await user.getIdToken(true);
-      await new Promise((resolve) => window.setTimeout(resolve, 350));
-      try {
-        const snapshot = await getDoc(adminRef(user.uid));
-        return snapshot.exists() && snapshot.data().role === "admin";
-      } catch (retryReason) {
-        if (isPermissionDenied(retryReason)) {
+  await user.getIdToken(true);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      const snapshot = await getDoc(adminRef(user.uid));
+      return snapshot.exists() && snapshot.data().role === "admin";
+    } catch (reason) {
+      if (!isPermissionDenied(reason) || attempt === 3) {
+        if (isPermissionDenied(reason)) {
           throw new Error(
             `Firestore denied access to admins/${user.uid} in Firebase project ${auth.app.options.projectId}. Confirm the current Firestore rules are deployed and the admin document has role set to admin.`,
-            { cause: retryReason },
+            { cause: reason },
           );
         }
-        throw retryReason;
+        throw reason;
       }
+      await new Promise((resolve) => window.setTimeout(resolve, 300 * (attempt + 1)));
     }
-    throw reason;
   }
+  return false;
 }
 
 async function requireAdmin() {
