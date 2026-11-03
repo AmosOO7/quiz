@@ -91,7 +91,19 @@ const publicQuiz = (id: string, value: JsonRecord) => {
 
 async function ensureSignedIn(candidate = false) {
   await auth.authStateReady();
-  if (!auth.currentUser && candidate) await signInAnonymously(auth);
+  if (!auth.currentUser && candidate) {
+    try {
+      await signInAnonymously(auth);
+    } catch (reason) {
+      if (isRecord(reason) && reason.code === "auth/admin-restricted-operation") {
+        throw new Error(
+          "Candidate sign-in is disabled in Firebase. In Firebase Console, open Authentication → Sign-in method and enable Anonymous, then try again.",
+          { cause: reason },
+        );
+      }
+      throw reason;
+    }
+  }
   if (!auth.currentUser) throw new Error("Sign in required");
   return auth.currentUser;
 }
