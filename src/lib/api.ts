@@ -535,6 +535,10 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         return {
           id: item.id,
           ...attempt,
+          sectionsSnapshot: quizSections({
+            sections: attempt.sectionsSnapshot,
+            comprehensions: attempt.comprehensionsSnapshot,
+          }),
           ...grade,
           activityCounts,
           completionStatus: grade.needsManualGrading ? "awaiting_grading" : "graded",
@@ -779,12 +783,14 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const submittedAt = new Date().toISOString();
       const finalAttempt = {
         ...draft,
+        comprehensionsSnapshot: draft.sectionsSnapshot || draft.comprehensionsSnapshot || [],
         status: "submitted",
         submittedAt,
         submissionType: type,
         answers,
         events,
       };
+      delete finalAttempt.sectionsSnapshot;
       delete finalAttempt.id;
       if (new TextEncoder().encode(JSON.stringify(finalAttempt)).byteLength > 900_000)
         return responseJson({ error: "This attempt is too large to submit. Contact the administrator before closing this page." }, 413);

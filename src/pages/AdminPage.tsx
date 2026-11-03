@@ -28,8 +28,8 @@ interface Result {
   score?: number; possibleScore?: number; percentage?: number;
   submissionType?: string; startAt?: string; submittedAt?: string;
   answers?: Record<string, string | string[]>;
-  gradedAnswers?: Record<string, { answer: string | string[]; correct?: boolean; points: number | null; status?: string }>;
   sectionsSnapshot?: QuizSection[];
+  gradedAnswers?: Record<string, { answer: string | string[]; correct?: boolean; points: number | null; status?: string }>;
   questionsSnapshot?: Array<{ id: string; prompt: string; type: QuestionType; points: number; options: Option[]; correctOptionIds?: string[]; sectionId?: string }>;
   activityCounts?: Record<string, number>;
 }

@@ -61,6 +61,7 @@ export default function CandidateTest({ quizId }: Props) {
   const [saved, setSaved] = useState(true);
   const [confirmSubmit, setConfirmSubmit] = useState(false);
   const submitLock = useRef(false);
+  const autoSubmitRetryAt = useRef(0);
   const saveTimer = useRef<number | null>(null);
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
   const saveRevision = useRef(0);
@@ -95,8 +96,10 @@ export default function CandidateTest({ quizId }: Props) {
 
   const submit = useCallback(async (automatic: boolean) => {
     if (!attempt || !resumeToken || submitLock.current) return;
+    if (automatic && Date.now() < autoSubmitRetryAt.current) return;
     submitLock.current = true;
     setBusy(true);
+    setError("");
     try {
       await saveQueue.current;
       const localAnswers = localStorage.getItem(answersKey(attempt.id));
@@ -108,13 +111,14 @@ export default function CandidateTest({ quizId }: Props) {
       }).catch(() => undefined);
       const { attempt: result } = await request<{ attempt: Attempt }>(
         `/api/attempts/${attempt.id}/submit`,
-        json({ type: automatic ? "automatic" : "manual" }, resumeToken),
+        json({ type: automatic ? "automatic" : "manual", answers: latestAnswers }, resumeToken),
       );
       setAttempt(result);
       setPage("done");
       localStorage.removeItem(answersKey(attempt.id));
       if (document.fullscreenElement) await document.exitFullscreen().catch(() => undefined);
     } catch (reason) {
+      if (automatic) autoSubmitRetryAt.current = Date.now() + 5000;
       submitLock.current = false;
       setError(reason instanceof Error ? reason.message : "Submission failed. Reconnect and try again.");
     } finally { setBusy(false); }
@@ -125,7 +129,7 @@ export default function CandidateTest({ quizId }: Props) {
     const tick = () => {
       const current = Date.now();
       setNow(current);
-      if (current >= Date.parse(attempt.endAt)) void submit(true);
+      if (current >= Date.parse(attempt.endAt) && current >= autoSubmitRetryAt.current) void submit(true);
     };
     tick();
     const timer = window.setInterval(tick, 500);
@@ -275,7 +279,7 @@ export default function CandidateTest({ quizId }: Props) {
     <QuizTaking
       quiz={quiz} questions={questions} sections={sections} answers={answers}
       currentIndex={currentIndex} progress={progress} remaining={remaining}
-      warning={warning} saved={saved} busy={busy} confirmSubmit={confirmSubmit}
+      warning={warning} error={error} saved={saved} busy={busy} confirmSubmit={confirmSubmit}
       locked={remaining <= 0 || attempt?.status !== "in_progress"}
       setConfirmSubmit={setConfirmSubmit} setQuestionIndex={setQuestionIndex}
       chooseAnswer={chooseAnswer} submit={submit}
@@ -286,14 +290,14 @@ export default function CandidateTest({ quizId }: Props) {
 function QuizTaking(props: {
   quiz: Quiz; questions: Question[]; sections: QuizSection[];
   answers: Record<string, string | string[]>; currentIndex: number; progress: number;
-  remaining: number; warning: string; saved: boolean; busy: boolean;
+  remaining: number; warning: string; error: string; saved: boolean; busy: boolean;
   locked: boolean;
   confirmSubmit: boolean; setConfirmSubmit: (value: boolean) => void;
   setQuestionIndex: (index: number) => void;
   chooseAnswer: (question: Question, optionId: string, checked: boolean) => void;
   submit: (automatic: boolean) => Promise<void>;
 }) {
-  const { quiz, questions, sections, answers, currentIndex, progress, remaining, warning, saved, busy, locked, confirmSubmit, setConfirmSubmit, setQuestionIndex, chooseAnswer, submit } = props;
+  const { quiz, questions, sections, answers, currentIndex, progress, remaining, warning, error, saved, busy, locked, confirmSubmit, setConfirmSubmit, setQuestionIndex, chooseAnswer, submit } = props;
   const question = questions[currentIndex];
   const section = sections.find((item) => item.id === question?.sectionId);
   const sectionQuestions = questions.filter((item) => item.sectionId === question?.sectionId);
@@ -302,6 +306,7 @@ function QuizTaking(props: {
     <main className="taking-shell">
       <header className="taking-header"><a className="brand-mark" href="/">ASSESSMENT PLATFORM</a><div className="timer-bar"><span>TIME REMAINING</span><strong>{formatTime(remaining)}</strong></div><span className="save-state">{saved ? "✓ Saved on device" : "Saving…"}</span></header>
       {warning && <div className="test-warning" role="status">{warning}</div>}
+      {error && <div className="admin-error" role="alert">{error}{remaining <= 0 && <button className="text-button" disabled={busy} onClick={() => void submit(true)}>Retry submission</button>}</div>}
       <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
       <section className="taking-content"><div className="taking-title"><p className="admin-kicker">{quiz.title}</p><h1>Question {currentIndex + 1} <span>of {questions.length}</span></h1>{question && <p className="section-question-number">{section?.title || "General questions"} · Question {sectionQuestionIndex + 1} of {sectionQuestions.length}</p>}</div>
         {question && <article className="candidate-question">{section?.text && <div className="comprehension-passage"><strong>{section.title}</strong><p>{section.text}</p></div>}<span className="question-points">{question.points} {question.points === 1 ? "point" : "points"}</span><h2>{question.prompt}</h2>
