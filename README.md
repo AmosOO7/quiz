@@ -68,6 +68,13 @@ published quiz content becomes available to candidates. Have the admin open
 the dashboard once after deploying the new Firestore rules and before sharing
 existing quiz links.
 
+In the quiz editor, add sections for comprehension passages or topics such as
+General Knowledge, Logic, or Law, then add questions directly to each section.
+Each section can have an optional reading passage. Questions stay together
+under their section, and the randomize setting shuffles questions within each
+section without changing the section order. Candidates see both the overall
+quiz question number and the question's number within its section.
+
 ## Publish on Netlify
 
 Connect this repository to Netlify. Use build command `npm run build` and

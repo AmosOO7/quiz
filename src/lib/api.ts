@@ -41,10 +41,16 @@ interface JsonRecord {
   startAt?: string;
   durationSeconds?: number;
   type?: string;
+  sectionId?: string;
+  comprehensionId?: string;
   points?: number;
   correctOptionIds?: string[];
   correctAnswer?: string;
   options?: JsonRecord[];
+  comprehensions?: JsonRecord[];
+  comprehensionsSnapshot?: JsonRecord[];
+  sections?: JsonRecord[];
+  sectionsSnapshot?: JsonRecord[];
   questions?: JsonRecord[];
   questionsSnapshot?: JsonRecord[];
   settings?: QuizSettings;
@@ -76,12 +82,32 @@ const stableId = async (value: string) => {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 };
+const shuffled = <T,>(items: T[]) => {
+  const result = [...items];
+  for (let index = result.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [result[index], result[swapIndex]] = [result[swapIndex], result[index]];
+  }
+  return result;
+};
 const publicQuestion = (question: JsonRecord) => {
   const result = { ...question };
+  if (!result.sectionId && result.comprehensionId) result.sectionId = result.comprehensionId;
+  delete result.comprehensionId;
   delete result.correctOptionIds;
   delete result.correctAnswer;
   return result;
 };
+const quizSections = (value: JsonRecord) => {
+  const sections = (value.sections || value.comprehensions || []) as JsonRecord[];
+  return sections.map((section) => ({ id: section.id, title: section.title, text: section.text || "" }));
+};
+const sectionedQuestions = (questions: JsonRecord[] = []) => questions.map((question) => {
+  const result = { ...question };
+  if (!result.sectionId && result.comprehensionId) result.sectionId = result.comprehensionId;
+  delete result.comprehensionId;
+  return result;
+});
 const publicQuiz = (id: string, value: JsonRecord) => {
   const settings = { ...(value.settings || {}) };
   delete settings.approvedEmails;
@@ -89,7 +115,8 @@ const publicQuiz = (id: string, value: JsonRecord) => {
     id,
     ...value,
     settings,
-    questions: (value.questions || []).map(publicQuestion),
+    sections: quizSections(value),
+    questions: sectionedQuestions((value.questions || []).map(publicQuestion)),
   };
 };
 
@@ -175,10 +202,11 @@ async function adminQuiz(id: string): Promise<JsonRecord> {
   return {
     id: quizSnapshot.id,
     ...value,
-    questions: ((value.questions || []) as JsonRecord[]).map((question) => ({
+    sections: quizSections(value),
+    questions: sectionedQuestions(((value.questions || []) as JsonRecord[]).map((question) => ({
       ...question,
       ...(answerById.get(question.id) || { correctOptionIds: [], correctAnswer: "" }),
-    })),
+    }))),
   };
 }
 
@@ -334,7 +362,7 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const now = new Date().toISOString();
       const ref = doc(quizzes);
       const quiz = {
-        title, description: "", instructions: "", durationSeconds, questions: [],
+        title, description: "", instructions: "", durationSeconds, questions: [], sections: [],
         settings: {
           randomizeQuestions: false, randomizeOptions: false, allowBackNavigation: true,
           releaseResults: false, allowMultipleAttempts: false, access: "public",
@@ -364,6 +392,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       if (attemptsCount.data().count > 0)
         return responseJson({ error: "This quiz already has participant attempts. Duplicate it to make changes without altering existing results." }, 409);
       const sourceQuestions: JsonRecord[] = Array.isArray(body.questions) ? body.questions.filter(isRecord) : [];
+      const sourceSections: JsonRecord[] = Array.isArray(body.sections) ? body.sections.filter(isRecord) : [];
+      const sectionIds = new Set(sourceSections.map((item) => item.id));
       const settings = isRecord(body.settings) ? body.settings : {};
       const approvedEmails: unknown[] = Array.isArray(settings.approvedEmails) ? settings.approvedEmails : [];
       if (!String(body.title || "").trim() || String(body.title).trim().length > 160 ||
@@ -373,6 +403,9 @@ async function route(path: string, init: RequestInit): Promise<Response> {
           (settings.startAt && !Number.isFinite(Date.parse(String(settings.startAt)))) ||
           (settings.deadline && !Number.isFinite(Date.parse(String(settings.deadline)))) ||
           (settings.startAt && settings.deadline && Date.parse(String(settings.deadline)) <= Date.parse(String(settings.startAt))) ||
+          sourceSections.some((item) => typeof item.id !== "string" || !item.id ||
+            typeof item.title !== "string" || typeof item.text !== "string") ||
+          sectionIds.size !== sourceSections.length ||
           sourceQuestions.length < 1 ||
           sourceQuestions.some((question: JsonRecord) => {
             const options = question.options || [];
@@ -381,6 +414,7 @@ async function route(path: string, init: RequestInit): Promise<Response> {
               !String(question.prompt || "").trim() ||
               !Number.isFinite(Number(question.points)) ||
               Number(question.points) < 0 ||
+              (question.sectionId !== undefined && !sectionIds.has(question.sectionId)) ||
               (question.type !== "short" && (
                 options.length < 2 ||
                 options.some((option: JsonRecord) => !String(option.text || "").trim()) ||
@@ -389,11 +423,18 @@ async function route(path: string, init: RequestInit): Promise<Response> {
               ));
           }))
         return responseJson({ error: "Check the quiz title, settings, and every question before saving." }, 400);
-      const { publicQuestions, answerQuestions } = splitQuestions(sourceQuestions);
+      const { publicQuestions, answerQuestions } = splitQuestions(sectionedQuestions(sourceQuestions));
       const quizData = { ...body };
       delete quizData.id;
+      delete quizData.comprehensions;
       const batch = writeBatch(firestore);
-      batch.update(ref, { ...quizData, questions: publicQuestions, publicData: true, updatedAt: new Date().toISOString() });
+      batch.update(ref, {
+        ...quizData,
+        sections: sourceSections,
+        questions: publicQuestions,
+        publicData: true,
+        updatedAt: new Date().toISOString(),
+      });
       batch.set(keyRef(id), { questions: answerQuestions });
       await batch.commit();
       return responseJson({ ok: true });
@@ -419,12 +460,18 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const source = await adminQuiz(id);
       if (!source.questions?.length) return responseJson({ error: "There are no questions to duplicate." }, 400);
       const now = new Date().toISOString();
+      const sectionIdMap = new Map((source.sections || []).map((section) => [String(section.id), crypto.randomUUID()]));
       const duplicate = {
         ...source,
         title: `${source.title || "Untitled quiz"} (copy)`,
+        sections: (source.sections || []).map((section) => ({
+          ...section,
+          id: sectionIdMap.get(String(section.id)),
+        })),
         questions: (source.questions || []).map((question) => ({
           ...question,
           id: crypto.randomUUID(),
+          ...(question.sectionId ? { sectionId: sectionIdMap.get(question.sectionId) } : {}),
           options: (question.options || []).map((option) => ({ ...option, id: crypto.randomUUID() })),
         })),
         settings: { ...(source.settings || {}), startAt: null, deadline: null },
@@ -435,6 +482,7 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const { publicQuestions, answerQuestions } = splitQuestions(duplicate.questions);
       const duplicateData = { ...duplicate };
       delete duplicateData.id;
+      delete duplicateData.comprehensions;
       const batch = writeBatch(firestore);
       batch.set(duplicateRef, { ...duplicateData, questions: publicQuestions });
       batch.set(keyRef(duplicateRef.id), { questions: answerQuestions });
@@ -569,11 +617,17 @@ async function route(path: string, init: RequestInit): Promise<Response> {
           return responseJson({ attempt: null });
         const attempt = { ...restored };
         delete attempt.questionsSnapshot;
+        delete attempt.sectionsSnapshot;
+        delete attempt.comprehensionsSnapshot;
         delete attempt.ownerUid;
         return responseJson({
           attempt,
           answers: restored.answers || {},
-          questions: restored.questionsSnapshot || [],
+          sections: quizSections({
+            sections: restored.sectionsSnapshot,
+            comprehensions: restored.comprehensionsSnapshot,
+          }),
+          questions: sectionedQuestions(restored.questionsSnapshot || []),
         });
       }
       if (!snapshot.exists() || snapshot.data().ownerUid !== user.uid ||
@@ -581,9 +635,14 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         return responseJson({ attempt: null });
       const attempt = await currentAttempt(snapshot);
       return responseJson({
-        attempt: Object.fromEntries(Object.entries(attempt).filter(([key]) => !["questionsSnapshot", "answers", "ownerUid"].includes(key))),
+        attempt: Object.fromEntries(Object.entries(attempt).filter(([key]) =>
+          !["questionsSnapshot", "sectionsSnapshot", "comprehensionsSnapshot", "answers", "ownerUid"].includes(key))),
         answers: snapshot.data().answers || {},
-        questions: attempt.questionsSnapshot || [],
+        questions: sectionedQuestions(attempt.questionsSnapshot || []),
+        sections: quizSections({
+          sections: attempt.sectionsSnapshot,
+          comprehensions: attempt.comprehensionsSnapshot,
+        }),
       });
     }
     if (apiParts[2] === "attempts" && method === "POST") {
@@ -607,11 +666,21 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         return responseJson({ error: "This email is not approved for this quiz" }, 403);
       if (settings.deadline && Date.now() >= Date.parse(settings.deadline))
         return responseJson({ error: "This quiz deadline has passed" }, 410);
-      const orderedQuestions = quizQuestions.map((question) => ({
+      const sourceQuestions = quizQuestions.map((question) => ({
         ...question,
-        ...(settings.randomizeOptions ? { options: [...(question.options || [])].sort(() => Math.random() - 0.5) } : {}),
+        ...((question.sectionId || question.comprehensionId)
+          ? { sectionId: question.sectionId || question.comprehensionId }
+          : {}),
+        ...(settings.randomizeOptions ? { options: shuffled(question.options || []) } : {}),
       }));
-      if (settings.randomizeQuestions) orderedQuestions.sort(() => Math.random() - 0.5);
+      const sectionList = quizSections(quiz);
+      const questionGroups = [
+        ...sectionList.map((section) => sourceQuestions.filter((question) => question.sectionId === section.id)),
+        sourceQuestions.filter((question) => !question.sectionId),
+      ];
+      const orderedQuestions = questionGroups
+        .filter((group) => group.length)
+        .flatMap((group) => settings.randomizeQuestions ? shuffled(group) : group);
       const startMs = Date.now();
       const now = new Date(startMs).toISOString();
       const attempt = {
@@ -630,6 +699,7 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         durationSeconds,
         releaseResults: Boolean(settings.releaseResults),
         questionsSnapshot: orderedQuestions,
+        sectionsSnapshot: sectionList,
         answers: {},
         activityCounts: { tab_switch: 0, focus_loss: 0, fullscreen_exit: 0, refresh: 0, online: 0, offline: 0 },
       };
@@ -637,7 +707,12 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       localStorage.setItem(localDraftKey(ref.id), JSON.stringify(localAttempt));
       localStorage.setItem(localAnswersKey(ref.id), JSON.stringify({}));
       localStorage.setItem(localEventsKey(ref.id), JSON.stringify([]));
-      return responseJson({ attempt: localAttempt, resumeToken, questions: orderedQuestions }, 201);
+      return responseJson({
+        attempt: localAttempt,
+        resumeToken,
+        questions: orderedQuestions,
+        sections: attempt.sectionsSnapshot,
+      }, 201);
     }
   }
 

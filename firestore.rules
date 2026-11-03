@@ -40,13 +40,18 @@ service cloud.firestore {
           "quizId", "quizTitle", "candidateName", "candidateEmail", "ownerUid",
           "consentedAt", "status", "createdAt", "startAt", "endAt",
           "submittedAt", "submissionType", "durationSeconds", "releaseResults",
-          "questionsSnapshot", "answers", "activityCounts", "events"
+          "questionsSnapshot", "sectionsSnapshot", "comprehensionsSnapshot",
+          "answers", "activityCounts", "events"
         ])
         && !request.resource.data.keys().hasAny([
           "score", "possibleScore", "percentage", "manualGrades", "gradedAnswers"
         ])
         && request.resource.data.answers is map
         && request.resource.data.questionsSnapshot is list
+        && (
+          request.resource.data.sectionsSnapshot is list
+          || request.resource.data.comprehensionsSnapshot is list
+        )
         && request.resource.data.events is list
         && request.resource.data.events.size() <= 1000
         && request.resource.data.submissionType in ["manual", "automatic"];

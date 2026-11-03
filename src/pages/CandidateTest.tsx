@@ -3,10 +3,11 @@ import { apiFetch } from "../lib/api";
 
 type QuestionType = "single" | "multiple" | "boolean" | "short";
 interface Option { id: string; text: string }
-interface Question { id: string; type: QuestionType; prompt: string; points: number; options: Option[] }
+interface QuizSection { id: string; title: string; text: string }
+interface Question { id: string; type: QuestionType; prompt: string; points: number; options: Option[]; sectionId?: string }
 interface Quiz {
   id: string; title: string; description: string; instructions: string;
-  durationSeconds: number; questions: Question[];
+  durationSeconds: number; questions: Question[]; sections?: QuizSection[];
   settings: { allowBackNavigation: boolean; releaseResults: boolean; allowMultipleAttempts: boolean };
 }
 interface Attempt {
@@ -45,6 +46,7 @@ export default function CandidateTest({ quizId }: Props) {
   const [quiz, setQuiz] = useState<Quiz | null>(null);
   const [attempt, setAttempt] = useState<Attempt | null>(null);
   const [questions, setQuestions] = useState<Question[]>([]);
+  const [sections, setSections] = useState<QuizSection[]>([]);
   const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
   const [currentIndex, setCurrentIndex] = useState(0);
   const [fullName, setFullName] = useState("");
@@ -67,7 +69,7 @@ export default function CandidateTest({ quizId }: Props) {
   useEffect(() => {
     let active = true;
     request<{ quiz: Quiz }>(`/api/quizzes/${quizId}`)
-      .then(({ quiz: value }) => { if (active) setQuiz(value); })
+      .then(({ quiz: value }) => { if (active) { setQuiz(value); setSections(value.sections || []); } })
       .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "Quiz unavailable"))
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
@@ -188,20 +190,20 @@ export default function CandidateTest({ quizId }: Props) {
           : await stableToken(`${quizId}:${normalizedEmail}`);
         localStorage.setItem(key, token);
       }
-      let existing: { attempt: Attempt | null; answers?: Record<string, string | string[]>; questions?: Question[] } = { attempt: null };
+      let existing: { attempt: Attempt | null; answers?: Record<string, string | string[]>; questions?: Question[]; sections?: QuizSection[] } = { attempt: null };
       if (token) {
         existing = await request(`/api/quizzes/${quizId}/attempts?email=${encodeURIComponent(normalizedEmail)}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
       }
       if (existing.attempt) {
-        const { attempt: resumed, answers: savedAnswers = {}, questions: resumedQuestions = [] } = existing;
+        const { attempt: resumed, answers: savedAnswers = {}, questions: resumedQuestions = [], sections: resumedSections = quiz.sections || [] } = existing;
         if (resumed.status === "submitted") {
           setAttempt(resumed); setPage("done"); return;
         }
         const local = localStorage.getItem(answersKey(resumed.id));
         const restoredAnswers = local ? JSON.parse(local) as Record<string, string | string[]> : savedAnswers;
-        setAttempt(resumed); setAnswers(restoredAnswers); setQuestions(resumedQuestions);
+        setAttempt(resumed); setAnswers(restoredAnswers); setQuestions(resumedQuestions); setSections(resumedSections);
         setResumeToken(token); setPage("test");
         if (local) {
           await request(`/api/attempts/${resumed.id}/answers`, {
@@ -211,13 +213,13 @@ export default function CandidateTest({ quizId }: Props) {
           }).catch(() => setWarning("Some device-saved answers could not be synced yet."));
         }
       } else {
-        const result = await request<{ attempt: Attempt; resumeToken: string; questions: Question[] }>(
+        const result = await request<{ attempt: Attempt; resumeToken: string; questions: Question[]; sections: QuizSection[] }>(
           `/api/quizzes/${quizId}/attempts`,
           json({ fullName: fullName.trim(), email: normalizedEmail, consent, resumeToken: token }),
         );
         localStorage.setItem(key, result.resumeToken);
         setResumeToken(result.resumeToken);
-        setAttempt(result.attempt); setQuestions(result.questions); setAnswers({});
+        setAttempt(result.attempt); setQuestions(result.questions); setSections(result.sections); setAnswers({});
         setPage("test");
       }
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not start this quiz"); }
@@ -271,7 +273,7 @@ export default function CandidateTest({ quizId }: Props) {
   };
   return (
     <QuizTaking
-      quiz={quiz} questions={questions} answers={answers}
+      quiz={quiz} questions={questions} sections={sections} answers={answers}
       currentIndex={currentIndex} progress={progress} remaining={remaining}
       warning={warning} saved={saved} busy={busy} confirmSubmit={confirmSubmit}
       locked={remaining <= 0 || attempt?.status !== "in_progress"}
@@ -282,7 +284,7 @@ export default function CandidateTest({ quizId }: Props) {
 }
 
 function QuizTaking(props: {
-  quiz: Quiz; questions: Question[];
+  quiz: Quiz; questions: Question[]; sections: QuizSection[];
   answers: Record<string, string | string[]>; currentIndex: number; progress: number;
   remaining: number; warning: string; saved: boolean; busy: boolean;
   locked: boolean;
@@ -291,15 +293,18 @@ function QuizTaking(props: {
   chooseAnswer: (question: Question, optionId: string, checked: boolean) => void;
   submit: (automatic: boolean) => Promise<void>;
 }) {
-  const { quiz, questions, answers, currentIndex, progress, remaining, warning, saved, busy, locked, confirmSubmit, setConfirmSubmit, setQuestionIndex, chooseAnswer, submit } = props;
+  const { quiz, questions, sections, answers, currentIndex, progress, remaining, warning, saved, busy, locked, confirmSubmit, setConfirmSubmit, setQuestionIndex, chooseAnswer, submit } = props;
   const question = questions[currentIndex];
+  const section = sections.find((item) => item.id === question?.sectionId);
+  const sectionQuestions = questions.filter((item) => item.sectionId === question?.sectionId);
+  const sectionQuestionIndex = sectionQuestions.findIndex((item) => item.id === question?.id);
   return (
     <main className="taking-shell">
       <header className="taking-header"><a className="brand-mark" href="/">ASSESSMENT PLATFORM</a><div className="timer-bar"><span>TIME REMAINING</span><strong>{formatTime(remaining)}</strong></div><span className="save-state">{saved ? "✓ Saved on device" : "Saving…"}</span></header>
       {warning && <div className="test-warning" role="status">{warning}</div>}
       <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
-      <section className="taking-content"><div className="taking-title"><p className="admin-kicker">{quiz.title}</p><h1>Question {currentIndex + 1} <span>of {questions.length}</span></h1></div>
-        {question && <article className="candidate-question"><span className="question-points">{question.points} {question.points === 1 ? "point" : "points"}</span><h2>{question.prompt}</h2>
+      <section className="taking-content"><div className="taking-title"><p className="admin-kicker">{quiz.title}</p><h1>Question {currentIndex + 1} <span>of {questions.length}</span></h1>{question && <p className="section-question-number">{section?.title || "General questions"} · Question {sectionQuestionIndex + 1} of {sectionQuestions.length}</p>}</div>
+        {question && <article className="candidate-question">{section?.text && <div className="comprehension-passage"><strong>{section.title}</strong><p>{section.text}</p></div>}<span className="question-points">{question.points} {question.points === 1 ? "point" : "points"}</span><h2>{question.prompt}</h2>
           {question.type === "short" ? <textarea disabled={locked} aria-label="Your answer" rows={5} value={String(answers[question.id] || "")} onChange={(e) => chooseAnswer(question, e.target.value, true)} /> : <div className="candidate-options">{question.options.map((option) => { const current = answers[question.id]; const checked = Array.isArray(current) ? current.includes(option.id) : current === option.id; return <label className={`candidate-option ${checked ? "selected" : ""}`} key={option.id}><input disabled={locked} type={question.type === "multiple" ? "checkbox" : "radio"} name={question.id} checked={checked} onChange={(e) => chooseAnswer(question, option.id, e.target.checked)} /><span>{option.text}</span></label>; })}</div>}
         </article>}
         <div className="question-nav"><button className="admin-secondary" disabled={locked || currentIndex === 0 || !quiz.settings.allowBackNavigation} onClick={() => setQuestionIndex(currentIndex - 1)}>← Previous</button><span>{Object.keys(answers).length} answered</span>{currentIndex < questions.length - 1 ? <button className="admin-primary" disabled={locked} onClick={() => setQuestionIndex(currentIndex + 1)}>Next question →</button> : <button className="admin-primary" disabled={locked} onClick={() => setConfirmSubmit(true)}>Review & submit</button>}</div>
