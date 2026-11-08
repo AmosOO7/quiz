@@ -284,6 +284,23 @@ body {
   border-bottom: 2px solid #fb923c;
 }
 
+.submission-processing {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid #93c5fd;
+  background: #eff6ff;
+  color: #1e3a8a;
+  text-align: center;
+}
+
+.submission-processing span {
+  font-size: 0.95rem;
+}
+
 .test-warning button {
   border: 0;
   background: transparent;

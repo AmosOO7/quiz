@@ -58,6 +58,8 @@ export default function CandidateTest({ quizId }: Props) {
   const [now, setNow] = useState(0);
   const [error, setError] = useState("");
   const [warning, setWarning] = useState("");
+  const [fullscreenNotice, setFullscreenNotice] = useState(false);
+  const [fullscreenActive, setFullscreenActive] = useState(false);
   const [saved, setSaved] = useState(true);
   const [confirmSubmit, setConfirmSubmit] = useState(false);
   const submitLock = useRef(false);
@@ -146,7 +148,15 @@ export default function CandidateTest({ quizId }: Props) {
     };
     const onVisibility = () => { if (document.hidden) { record("tab_switch"); setWarning("You left the quiz page. This activity was recorded as a possible interruption."); } };
     const onBlur = () => { record("focus_loss"); setWarning("The quiz window lost focus. This activity was recorded."); };
-    const onFullscreen = () => { if (!document.fullscreenElement) { record("fullscreen_exit"); setWarning("Full-screen mode was exited. Return to full screen if possible."); } };
+    const onFullscreen = () => {
+      const active = Boolean(document.fullscreenElement);
+      setFullscreenActive(active);
+      if (!active) {
+        record("fullscreen_exit");
+        setFullscreenNotice(true);
+        setWarning("Full-screen mode was exited. Return to full screen if possible.");
+      }
+    };
     const onOnline = () => {
       const queued = JSON.parse(localStorage.getItem(eventsKey(attempt.id)) || "[]") as string[];
       void (async () => {
@@ -183,6 +193,7 @@ export default function CandidateTest({ quizId }: Props) {
         await document.documentElement.requestFullscreen().catch(() => {
           setWarning("Full-screen could not be enabled. Continue in standard window mode.");
         });
+        setFullscreenActive(Boolean(document.fullscreenElement));
       } else {
         setWarning("Full-screen is unavailable in this browser; you can continue in this window.");
       }
@@ -280,6 +291,16 @@ export default function CandidateTest({ quizId }: Props) {
       quiz={quiz} questions={questions} sections={sections} answers={answers}
       currentIndex={currentIndex} progress={progress} remaining={remaining}
       warning={warning} error={error} saved={saved} busy={busy} confirmSubmit={confirmSubmit}
+      fullscreenNotice={fullscreenNotice} fullscreenActive={fullscreenActive}
+      restoreFullscreen={() => {
+        void document.documentElement.requestFullscreen().catch(() => {
+          setWarning("Full-screen could not be restored. Use your browser's full-screen control if available.");
+        });
+      }}
+      dismissFullscreenNotice={() => {
+        setFullscreenNotice(false);
+        setWarning((current) => current.startsWith("Full-screen mode was exited.") ? "" : current);
+      }}
       locked={remaining <= 0 || attempt?.status !== "in_progress"}
       setConfirmSubmit={setConfirmSubmit} setQuestionIndex={setQuestionIndex}
       chooseAnswer={chooseAnswer} submit={submit}
@@ -291,13 +312,15 @@ function QuizTaking(props: {
   quiz: Quiz; questions: Question[]; sections: QuizSection[];
   answers: Record<string, string | string[]>; currentIndex: number; progress: number;
   remaining: number; warning: string; error: string; saved: boolean; busy: boolean;
+  fullscreenNotice: boolean; fullscreenActive: boolean;
+  restoreFullscreen: () => void; dismissFullscreenNotice: () => void;
   locked: boolean;
   confirmSubmit: boolean; setConfirmSubmit: (value: boolean) => void;
   setQuestionIndex: (index: number) => void;
   chooseAnswer: (question: Question, optionId: string, checked: boolean) => void;
   submit: (automatic: boolean) => Promise<void>;
 }) {
-  const { quiz, questions, sections, answers, currentIndex, progress, remaining, warning, error, saved, busy, locked, confirmSubmit, setConfirmSubmit, setQuestionIndex, chooseAnswer, submit } = props;
+  const { quiz, questions, sections, answers, currentIndex, progress, remaining, warning, error, saved, busy, locked, confirmSubmit, setConfirmSubmit, setQuestionIndex, chooseAnswer, submit, fullscreenNotice, fullscreenActive, restoreFullscreen, dismissFullscreenNotice } = props;
   const question = questions[currentIndex];
   const section = sections.find((item) => item.id === question?.sectionId);
   const sectionQuestions = questions.filter((item) => item.sectionId === question?.sectionId);
@@ -306,6 +329,14 @@ function QuizTaking(props: {
     <main className="taking-shell">
       <header className="taking-header"><a className="brand-mark" href="/">ASSESSMENT PLATFORM</a><div className="timer-bar"><span>TIME REMAINING</span><strong>{formatTime(remaining)}</strong></div><span className="save-state">{saved ? "✓ Saved on device" : "Saving…"}</span></header>
       {warning && <div className="test-warning" role="status">{warning}</div>}
+      {fullscreenNotice && <div className="test-warning fullscreen-notice" role="status">
+        <span>{fullscreenActive
+          ? "You are back in full-screen mode. This warning was recorded."
+          : "Full-screen mode was exited. This activity has been recorded."}</span>
+        {!fullscreenActive && document.fullscreenEnabled && <button onClick={restoreFullscreen}>Go back to full screen</button>}
+        {fullscreenActive && <button onClick={dismissFullscreenNotice}>Dismiss</button>}
+      </div>}
+      {busy && <div className="submission-processing" role="status" aria-live="polite"><strong>Processing your submission…</strong><span>Please do not refresh, close, or leave this page until confirmation appears.</span></div>}
       {error && <div className="admin-error" role="alert">{error}{remaining <= 0 && <button className="text-button" disabled={busy} onClick={() => void submit(true)}>Retry submission</button>}</div>}
       <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
       <section className="taking-content"><div className="taking-title"><p className="admin-kicker">{quiz.title}</p><h1>Question {currentIndex + 1} <span>of {questions.length}</span></h1>{question && <p className="section-question-number">{section?.title || "General questions"} · Question {sectionQuestionIndex + 1} of {sectionQuestions.length}</p>}</div>
@@ -315,7 +346,7 @@ function QuizTaking(props: {
         <div className="question-nav"><button className="admin-secondary" disabled={locked || currentIndex === 0 || !quiz.settings.allowBackNavigation} onClick={() => setQuestionIndex(currentIndex - 1)}>← Previous</button><span>{Object.keys(answers).length} answered</span>{currentIndex < questions.length - 1 ? <button className="admin-primary" disabled={locked} onClick={() => setQuestionIndex(currentIndex + 1)}>Next question →</button> : <button className="admin-primary" disabled={locked} onClick={() => setConfirmSubmit(true)}>Review & submit</button>}</div>
         <nav className="question-index" aria-label="Question navigation">{questions.map((item, index) => <button key={item.id} className={index === currentIndex ? "current" : answers[item.id] ? "answered" : ""} onClick={() => setQuestionIndex(index)} disabled={locked || (!quiz.settings.allowBackNavigation && index < currentIndex)}>{index + 1}</button>)}</nav>
       </section>
-      {confirmSubmit && <div className="modal-overlay" role="dialog" aria-modal="true"><section className="modal"><h2>Submit your quiz?</h2><p>{questions.length - Object.keys(answers).length} question(s) may be unanswered. You cannot change answers after submission.</p><div className="confirmation-actions"><button className="admin-secondary" onClick={() => setConfirmSubmit(false)}>Review answers</button><button className="admin-primary" disabled={busy} onClick={() => void submit(false)}>Confirm submission</button></div></section></div>}
+      {confirmSubmit && <div className="modal-overlay" role="dialog" aria-modal="true"><section className="modal"><h2>{busy ? "Processing your submission…" : "Submit your quiz?"}</h2><p>{busy ? "Please do not refresh, close, or leave this page. Your answers are being submitted." : `${questions.length - Object.keys(answers).length} question(s) may be unanswered. You cannot change answers after submission.`}</p><div className="confirmation-actions"><button className="admin-secondary" disabled={busy} onClick={() => setConfirmSubmit(false)}>Review answers</button><button className="admin-primary" disabled={busy} onClick={() => void submit(false)}>{busy ? "Submitting…" : "Confirm submission"}</button></div></section></div>}
     </main>
   );
 }
