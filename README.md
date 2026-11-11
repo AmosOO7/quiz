@@ -68,6 +68,13 @@ published quiz content becomes available to candidates. Have the admin open
 the dashboard once after deploying the new Firestore rules and before sharing
 existing quiz links.
 
+Scheduled opening and closing times are also stored as Firestore timestamps
+and checked against Firestore's server time in the security rules. Changing a
+candidate laptop's clock does not open a scheduled quiz early. Deploy the
+current Firestore rules after updating the app. For older scheduled quizzes,
+unpublish, save the quiz again, and republish it so the server-checked schedule
+timestamps are added.
+
 In the quiz editor, add sections for comprehension passages or topics such as
 General Knowledge, Logic, or Law, then add questions directly to each section.
 Each section can have an optional reading passage. Questions stay together

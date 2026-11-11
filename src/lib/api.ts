@@ -213,7 +213,18 @@ async function adminQuiz(id: string): Promise<JsonRecord> {
 async function candidateQuiz(id: string): Promise<JsonRecord> {
   const cached = quizCache.get(id);
   if (cached) return cached;
-  const snapshot = await getDoc(quizRef(id));
+  let snapshot;
+  try {
+    snapshot = await getDoc(quizRef(id));
+  } catch (reason) {
+    if (isPermissionDenied(reason)) {
+      throw new Error(
+        "This quiz is not available at the current scheduled time. Please check the opening time and try again.",
+        { cause: reason },
+      );
+    }
+    throw reason;
+  }
   if (!snapshot.exists() || snapshot.data().status !== "published" || snapshot.data().publicData !== true)
     throw new Error("Quiz link is invalid or unavailable");
   const quiz = snapshot.data() as JsonRecord;
@@ -363,6 +374,7 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const ref = doc(quizzes);
       const quiz = {
         title, description: "", instructions: "", durationSeconds, questions: [], sections: [],
+        accessOpensAt: null, accessClosesAt: null,
         settings: {
           randomizeQuestions: false, randomizeOptions: false, allowBackNavigation: true,
           releaseResults: false, allowMultipleAttempts: false, access: "public",
@@ -430,6 +442,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const batch = writeBatch(firestore);
       batch.update(ref, {
         ...quizData,
+        accessOpensAt: settings.startAt ? new Date(String(settings.startAt)) : null,
+        accessClosesAt: settings.deadline ? new Date(String(settings.deadline)) : null,
         sections: sourceSections,
         questions: publicQuestions,
         publicData: true,
@@ -475,6 +489,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
           options: (question.options || []).map((option) => ({ ...option, id: crypto.randomUUID() })),
         })),
         settings: { ...(source.settings || {}), startAt: null, deadline: null },
+        accessOpensAt: null,
+        accessClosesAt: null,
         status: "draft", publishedAt: null, createdAt: now, updatedAt: now,
         publicData: true,
       };

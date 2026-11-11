@@ -16,6 +16,29 @@ service cloud.firestore {
         && get(adminRecordPath(request.auth.uid)).data.role == "admin";
     }
 
+    function scheduleAllowsAccess(quiz) {
+      return (
+        (
+          quiz.keys().hasAny(["accessOpensAt"])
+            ? quiz.accessOpensAt == null || request.time >= quiz.accessOpensAt
+            : (
+              !quiz.keys().hasAny(["settings"])
+              || !quiz.settings.keys().hasAny(["startAt"])
+              || quiz.settings.startAt == null
+            )
+        )
+        && (
+          quiz.keys().hasAny(["accessClosesAt"])
+            ? quiz.accessClosesAt == null || request.time < quiz.accessClosesAt
+            : (
+              !quiz.keys().hasAny(["settings"])
+              || !quiz.settings.keys().hasAny(["deadline"])
+              || quiz.settings.deadline == null
+            )
+        )
+      );
+    }
+
     match /admins/{uid} {
       allow get: if signedIn() && request.auth.uid == uid;
       allow list, create, update, delete: if false;
@@ -23,7 +46,11 @@ service cloud.firestore {
 
     match /quizzes/{quizId} {
       allow get: if isAdmin()
-        || (resource.data.status == "published" && resource.data.publicData == true);
+        || (
+          resource.data.status == "published"
+          && resource.data.publicData == true
+          && scheduleAllowsAccess(resource.data)
+        );
       allow list: if isAdmin();
       allow create, update, delete: if isAdmin();
     }
@@ -35,6 +62,9 @@ service cloud.firestore {
     match /quizAttempts/{attemptId} {
       allow create: if signedIn()
         && request.resource.data.ownerUid == request.auth.uid
+        && get(/databases/$(database)/documents/quizzes/$(request.resource.data.quizId)).data.status == "published"
+        && get(/databases/$(database)/documents/quizzes/$(request.resource.data.quizId)).data.publicData == true
+        && scheduleAllowsAccess(get(/databases/$(database)/documents/quizzes/$(request.resource.data.quizId)).data)
         && request.resource.data.status == "submitted"
         && request.resource.data.keys().hasOnly([
           "quizId", "quizTitle", "candidateName", "candidateEmail", "ownerUid",
