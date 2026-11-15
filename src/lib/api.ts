@@ -575,7 +575,26 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       });
     }
     if (action === "export.csv" && method === "GET") {
-      const rows: string[][] = [["name", "email", "status", "score", "possibleScore", "percentage", "startedAt", "submittedAt", "submissionType"]];
+      const headers = [
+        "name",
+        "email",
+        "status",
+        "score",
+        "possibleScore",
+        "percentage",
+        "startedAt",
+        "submittedAt",
+        "submissionType",
+        "tab_switches",
+        "focus_losses",
+        "fullscreen_exits",
+        "refreshes",
+        "online_events",
+        "offline_events",
+        "monitoring_events",
+        "activity_summary",
+      ];
+      const rows: string[][] = [headers];
       const [quizSnapshot, keysSnapshot] = await Promise.all([getDoc(quizRef(id)), getDoc(keyRef(id))]);
       if (!quizSnapshot.exists()) throw new Error("Quiz content is unavailable for export");
       const sourceQuestions = (quizSnapshot.data().questions || []) as JsonRecord[];
@@ -596,7 +615,36 @@ async function route(path: string, init: RequestInit): Promise<Response> {
             answerQuestions,
           );
           const grade = calculateScore(questions, data.answers || {}, data.manualGrades || {});
-          return [data.candidateName, data.candidateEmail, data.status, grade.score, grade.possibleScore, grade.percentage, data.startAt, data.submittedAt, data.submissionType].map(quoteCsv);
+          const activityCounts: Record<string, number> = {};
+          (data.events || []).forEach((event: JsonRecord) => {
+            const type = String(event.type || "");
+            activityCounts[type] = (activityCounts[type] || 0) + 1;
+          });
+          const eventLog = (data.events || [])
+            .map((event: JsonRecord) => `${String(event.type || "unknown")}@${new Date(String(event.at || data.startAt || data.createdAt || new Date().toISOString())).toISOString()}`)
+            .join("; ") || "none";
+          const summary = Object.entries(activityCounts)
+            .map(([key, count]) => `${key.replaceAll("_", " ")}:${count}`)
+            .join("; ") || "none";
+          return [
+            data.candidateName,
+            data.candidateEmail,
+            data.status,
+            grade.score,
+            grade.possibleScore,
+            grade.percentage,
+            data.startAt,
+            data.submittedAt,
+            data.submissionType,
+            activityCounts.tab_switch ?? 0,
+            activityCounts.focus_loss ?? 0,
+            activityCounts.fullscreen_exit ?? 0,
+            activityCounts.refresh ?? 0,
+            activityCounts.online ?? 0,
+            activityCounts.offline ?? 0,
+            eventLog,
+            summary,
+          ].map(quoteCsv);
         }));
         rows.push(...pageRows);
         if (page.docs.length < pageSize) break;
