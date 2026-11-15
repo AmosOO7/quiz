@@ -82,6 +82,7 @@ export default function AdminPage() {
   const [quizzes, setQuizzes] = useState<Quiz[]>([]);
   const [selected, setSelected] = useState<Quiz | null>(null);
   const [resultsFor, setResultsFor] = useState<string | null>(null);
+  const [exportingQuizId, setExportingQuizId] = useState<string | null>(null);
   const [results, setResults] = useState<Result[]>([]);
   const [resultsPage, setResultsPage] = useState(1);
   const [resultsCursors, setResultsCursors] = useState<Array<string | null>>([null]);
@@ -245,9 +246,15 @@ export default function AdminPage() {
     } catch { setError("Clipboard access was denied. Select and copy the link manually."); }
   };
   const exportResults = async (quizId: string) => {
+    if (exportingQuizId) return;
+    setExportingQuizId(quizId);
+    setError("");
     try {
       const response = await apiFetch(`/api/admin/quizzes/${quizId}/export.csv`);
-      if (!response.ok) throw new Error("CSV export failed");
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.error || "CSV export failed");
+      }
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -255,8 +262,11 @@ export default function AdminPage() {
       link.download = `quiz-${quizId}-results.csv`;
       link.click();
       URL.revokeObjectURL(url);
+      setNotice("All quiz attempts were exported.");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "CSV export failed");
+    } finally {
+      setExportingQuizId(null);
     }
   };
   const deleteQuiz = async (id: string) => {
@@ -351,6 +361,7 @@ export default function AdminPage() {
       <main className="admin-container admin-wide"><section className="admin-card quiz-editor">
         <header className="admin-heading"><div><p className="admin-kicker">QUIZ BUILDER</p><h1>{selected.title}</h1></div><button className="admin-secondary" onClick={() => { setSelected(null); void loadQuizzes(); }}>Back to dashboard</button></header>
         {error && <p className="admin-error" role="alert">{error}</p>}{notice && <p className="admin-success">{notice}</p>}
+        {exportingQuizId && <p className="admin-note" role="status">Preparing the full CSV export for this quiz. This may take a little while for large candidate lists.</p>}
         <div className="editor-grid">
           <label>Quiz title<input value={selected.title} onChange={(e) => update("title", e.target.value)} /></label>
           <label>Duration (minutes)<input type="number" min="1" value={selected.durationSeconds / 60} onChange={(e) => update("durationSeconds", Math.max(60, Number(e.target.value) * 60))} /></label>

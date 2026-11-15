@@ -240,6 +240,14 @@ async function scoringQuestions(quizId: string, snapshotQuestions: JsonRecord[])
   if (!quizSnapshot.exists()) throw new Error("Quiz content is unavailable for scoring");
   const sourceQuestions = (quizSnapshot.data().questions || []) as JsonRecord[];
   const answerQuestions = (keysSnapshot.data()?.questions || []) as JsonRecord[];
+  return mergeScoringQuestions(snapshotQuestions, sourceQuestions, answerQuestions);
+}
+
+function mergeScoringQuestions(
+  snapshotQuestions: JsonRecord[],
+  sourceQuestions: JsonRecord[],
+  answerQuestions: JsonRecord[],
+) {
   const sourceById = new Map(sourceQuestions.map((question) => [question.id, question]));
   const answersById = new Map(answerQuestions.map((question) => [question.id, question]));
   return snapshotQuestions.flatMap((snapshotQuestion) => {
@@ -567,13 +575,32 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       });
     }
     if (action === "export.csv" && method === "GET") {
-      const snapshots = await getDocs(query(attempts, where("quizId", "==", id), orderBy("createdAt", "desc"), limit(5000)));
-      const rows = [["name", "email", "status", "score", "possibleScore", "percentage", "startedAt", "submittedAt", "submissionType"]];
-      for (const item of snapshots.docs) {
-        const data = item.data();
-        const questions = await scoringQuestions(id, data.questionsSnapshot || []);
-        const grade = calculateScore(questions, data.answers || {}, data.manualGrades || {});
-        rows.push([data.candidateName, data.candidateEmail, data.status, grade.score, grade.possibleScore, grade.percentage, data.startAt, data.submittedAt, data.submissionType].map(quoteCsv) as never);
+      const rows: string[][] = [["name", "email", "status", "score", "possibleScore", "percentage", "startedAt", "submittedAt", "submissionType"]];
+      const [quizSnapshot, keysSnapshot] = await Promise.all([getDoc(quizRef(id)), getDoc(keyRef(id))]);
+      if (!quizSnapshot.exists()) throw new Error("Quiz content is unavailable for export");
+      const sourceQuestions = (quizSnapshot.data().questions || []) as JsonRecord[];
+      const answerQuestions = (keysSnapshot.data()?.questions || []) as JsonRecord[];
+      const pageSize = 500;
+      let cursor: QueryDocumentSnapshot<DocumentData> | undefined;
+      while (true) {
+        const base = [where("quizId", "==", id), orderBy("createdAt", "desc")] as const;
+        const pageQuery = cursor
+          ? query(attempts, ...base, startAfter(cursor), limit(pageSize))
+          : query(attempts, ...base, limit(pageSize));
+        const page = await getDocs(pageQuery);
+        const pageRows = await Promise.all(page.docs.map(async (item) => {
+          const data = item.data();
+          const questions = mergeScoringQuestions(
+            data.questionsSnapshot || [],
+            sourceQuestions,
+            answerQuestions,
+          );
+          const grade = calculateScore(questions, data.answers || {}, data.manualGrades || {});
+          return [data.candidateName, data.candidateEmail, data.status, grade.score, grade.possibleScore, grade.percentage, data.startAt, data.submittedAt, data.submissionType].map(quoteCsv);
+        }));
+        rows.push(...pageRows);
+        if (page.docs.length < pageSize) break;
+        cursor = page.docs[page.docs.length - 1];
       }
       return new Response(rows.map((row) => row.join(",")).join("\r\n"), {
         headers: { "Content-Type": "text/csv", "Content-Disposition": `attachment; filename="quiz-${id}-results.csv"` },

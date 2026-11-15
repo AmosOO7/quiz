@@ -82,6 +82,9 @@ under their section, and the randomize setting shuffles questions within each
 section without changing the section order. Candidates see both the overall
 quiz question number and the question's number within its section.
 
+The admin CSV export downloads every attempt for a quiz. It reads attempts in
+pages, so there is no fixed 5,000-attempt export limit.
+
 ## Publish on Netlify
 
 Connect this repository to Netlify. Use build command `npm run build` and
