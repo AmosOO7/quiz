@@ -306,7 +306,7 @@ export default function AdminPage() {
     if (!window.confirm(
       `Permanently delete all ${resultsTotal} stored attempts for "${title}", including answers and monitoring records? Candidates currently taking the quiz may still submit later.`,
     )) return;
-    if (window.prompt(`Type DELETE to permanently remove these attempts for "${title}".`) !== "DELETE") return;
+    if (window.prompt(`Type DELETE to permanently remove these attempts for "${title}".`)?.trim().toUpperCase() !== "DELETE") return;
 
     setDeletingAttemptsQuizId(id);
     setError("");

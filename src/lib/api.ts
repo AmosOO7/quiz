@@ -405,7 +405,6 @@ async function route(path: string, init: RequestInit): Promise<Response> {
     const ref = quizRef(id);
     if (!action && method === "GET") return responseJson({ quiz: await adminQuiz(id) });
     if (action === "attempts" && method === "DELETE") {
-      let cursor: QueryDocumentSnapshot<DocumentData> | undefined;
       let deletedAttempts = 0;
       let batch = writeBatch(firestore);
       let pendingWrites = 0;
@@ -421,11 +420,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       };
 
       while (true) {
-        const base = [where("quizId", "==", id), orderBy("createdAt", "desc")] as const;
-        const pageQuery = cursor
-          ? query(attempts, ...base, startAfter(cursor), limit(100))
-          : query(attempts, ...base, limit(100));
-        const page = await getDocs(pageQuery);
+        const page = await getDocs(query(attempts, where("quizId", "==", id), limit(100)));
+        if (page.empty) break;
         for (const attempt of page.docs) {
           const eventSnapshot = await getDocs(collection(attempt.ref, "events"));
           for (const event of eventSnapshot.docs) {
@@ -438,10 +434,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
           pendingAttemptDeletes += 1;
           if (pendingWrites >= 450) await commitBatch();
         }
-        if (page.docs.length < 100) break;
-        cursor = page.docs[page.docs.length - 1];
+        await commitBatch();
       }
-      await commitBatch();
       return responseJson({ deletedAttempts });
     }
     if (!action && method === "PUT") {
