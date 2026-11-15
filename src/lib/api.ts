@@ -404,6 +404,46 @@ async function route(path: string, init: RequestInit): Promise<Response> {
     const action = apiParts[3];
     const ref = quizRef(id);
     if (!action && method === "GET") return responseJson({ quiz: await adminQuiz(id) });
+    if (action === "attempts" && method === "DELETE") {
+      let cursor: QueryDocumentSnapshot<DocumentData> | undefined;
+      let deletedAttempts = 0;
+      let batch = writeBatch(firestore);
+      let pendingWrites = 0;
+      let pendingAttemptDeletes = 0;
+
+      const commitBatch = async () => {
+        if (!pendingWrites) return;
+        await batch.commit();
+        deletedAttempts += pendingAttemptDeletes;
+        batch = writeBatch(firestore);
+        pendingWrites = 0;
+        pendingAttemptDeletes = 0;
+      };
+
+      while (true) {
+        const base = [where("quizId", "==", id), orderBy("createdAt", "desc")] as const;
+        const pageQuery = cursor
+          ? query(attempts, ...base, startAfter(cursor), limit(100))
+          : query(attempts, ...base, limit(100));
+        const page = await getDocs(pageQuery);
+        for (const attempt of page.docs) {
+          const eventSnapshot = await getDocs(collection(attempt.ref, "events"));
+          for (const event of eventSnapshot.docs) {
+            batch.delete(event.ref);
+            pendingWrites += 1;
+            if (pendingWrites >= 450) await commitBatch();
+          }
+          batch.delete(attempt.ref);
+          pendingWrites += 1;
+          pendingAttemptDeletes += 1;
+          if (pendingWrites >= 450) await commitBatch();
+        }
+        if (page.docs.length < 100) break;
+        cursor = page.docs[page.docs.length - 1];
+      }
+      await commitBatch();
+      return responseJson({ deletedAttempts });
+    }
     if (!action && method === "PUT") {
       const existing = await getDoc(ref);
       if (!existing.exists()) return responseJson({ error: "Quiz not found" }, 404);
