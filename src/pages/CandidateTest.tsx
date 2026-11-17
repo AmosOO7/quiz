@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "../lib/api";
 
-type QuestionType = "single" | "multiple" | "boolean" | "short";
+type QuestionType = "single" | "multiple" | "boolean" | "short" | "essay";
 interface Option { id: string; text: string }
 interface QuizSection { id: string; title: string; text: string }
-interface Question { id: string; type: QuestionType; prompt: string; points: number; options: Option[]; sectionId?: string }
+interface Question { id: string; type: QuestionType; prompt: string; points: number; options: Option[]; minimumWords?: number; sectionId?: string }
 interface Quiz {
   id: string; title: string; description: string; instructions: string;
   durationSeconds: number; questions: Question[]; sections?: QuizSection[];
@@ -34,6 +34,8 @@ const json = (body: object, token?: string): RequestInit => ({
 });
 const formatTime = (seconds: number) => `${Math.floor(seconds / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
 const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const countWords = (value: unknown) =>
+  String(value || "").trim().split(/\s+/u).filter(Boolean).length;
 const sessionKey = (quizId: string, email: string) => `quiz-session:${quizId}:${email.toLowerCase()}`;
 const answersKey = (attemptId: string) => `quiz-answers:${attemptId}`;
 const eventsKey = (attemptId: string) => `quiz-events:${attemptId}`;
@@ -99,6 +101,18 @@ export default function CandidateTest({ quizId }: Props) {
   const submit = useCallback(async (automatic: boolean) => {
     if (!attempt || !resumeToken || submitLock.current) return;
     if (automatic && Date.now() < autoSubmitRetryAt.current) return;
+    if (!automatic) {
+      const unmetEssay = questions.find((question) =>
+        question.type === "essay" &&
+        countWords(answers[question.id]) < Number(question.minimumWords || 0),
+      );
+      if (unmetEssay) {
+        setCurrentIndex(questions.findIndex((question) => question.id === unmetEssay.id));
+        setConfirmSubmit(false);
+        setError(`Essay question requires at least ${Number(unmetEssay.minimumWords)} words before you can submit.`);
+        return;
+      }
+    }
     submitLock.current = true;
     setBusy(true);
     setError("");
@@ -124,7 +138,7 @@ export default function CandidateTest({ quizId }: Props) {
       submitLock.current = false;
       setError(reason instanceof Error ? reason.message : "Submission failed. Reconnect and try again.");
     } finally { setBusy(false); }
-  }, [attempt, resumeToken, answers]);
+  }, [attempt, resumeToken, answers, questions]);
 
   useEffect(() => {
     if (!attempt || page !== "test" || attempt.status !== "in_progress") return;
@@ -341,7 +355,7 @@ function QuizTaking(props: {
       <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
       <section className="taking-content"><div className="taking-title"><p className="admin-kicker">{quiz.title}</p><h1>Question {currentIndex + 1} <span>of {questions.length}</span></h1>{question && <p className="section-question-number">{section?.title || "General questions"} · Question {sectionQuestionIndex + 1} of {sectionQuestions.length}</p>}</div>
         {question && <article className="candidate-question">{section?.text && <div className="comprehension-passage"><strong>{section.title}</strong><p>{section.text}</p></div>}<span className="question-points">{question.points} {question.points === 1 ? "point" : "points"}</span><h2>{question.prompt}</h2>
-          {question.type === "short" ? <textarea disabled={locked} aria-label="Your answer" rows={5} value={String(answers[question.id] || "")} onChange={(e) => chooseAnswer(question, e.target.value, true)} /> : <div className="candidate-options">{question.options.map((option) => { const current = answers[question.id]; const checked = Array.isArray(current) ? current.includes(option.id) : current === option.id; return <label className={`candidate-option ${checked ? "selected" : ""}`} key={option.id}><input disabled={locked} type={question.type === "multiple" ? "checkbox" : "radio"} name={question.id} checked={checked} onChange={(e) => chooseAnswer(question, option.id, e.target.checked)} /><span>{option.text}</span></label>; })}</div>}
+          {question.type === "short" || question.type === "essay" ? <><textarea disabled={locked} aria-label={question.type === "essay" ? "Essay response" : "Your answer"} rows={question.type === "essay" ? 14 : 5} value={String(answers[question.id] || "")} onChange={(e) => chooseAnswer(question, e.target.value, true)} />{question.type === "essay" && <p className="essay-word-count">{countWords(answers[question.id])} / {question.minimumWords ?? 250} words minimum</p>}</> : <div className="candidate-options">{question.options.map((option) => { const current = answers[question.id]; const checked = Array.isArray(current) ? current.includes(option.id) : current === option.id; return <label className={`candidate-option ${checked ? "selected" : ""}`} key={option.id}><input disabled={locked} type={question.type === "multiple" ? "checkbox" : "radio"} name={question.id} checked={checked} onChange={(e) => chooseAnswer(question, option.id, e.target.checked)} /><span>{option.text}</span></label>; })}</div>}
         </article>}
         <div className="question-nav"><button className="admin-secondary" disabled={locked || currentIndex === 0 || !quiz.settings.allowBackNavigation} onClick={() => setQuestionIndex(currentIndex - 1)}>← Previous</button><span>{Object.keys(answers).length} answered</span>{currentIndex < questions.length - 1 ? <button className="admin-primary" disabled={locked} onClick={() => setQuestionIndex(currentIndex + 1)}>Next question →</button> : <button className="admin-primary" disabled={locked} onClick={() => setConfirmSubmit(true)}>Review & submit</button>}</div>
         <nav className="question-index" aria-label="Question navigation">{questions.map((item, index) => <button key={item.id} className={index === currentIndex ? "current" : answers[item.id] ? "answered" : ""} onClick={() => setQuestionIndex(index)} disabled={locked || (!quiz.settings.allowBackNavigation && index < currentIndex)}>{index + 1}</button>)}</nav>

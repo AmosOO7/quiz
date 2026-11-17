@@ -82,6 +82,11 @@ under their section, and the randomize setting shuffles questions within each
 section without changing the section order. Candidates see both the overall
 quiz question number and the question's number within its section.
 
+The quiz editor also supports essay questions. Set a minimum word count for
+each essay (250 words by default). Candidates see their live word count and
+must meet the minimum to submit manually. Essays are flagged for administrator
+grading; if the timer expires first, the work is still submitted for review.
+
 The admin CSV export downloads every attempt for a quiz. It reads attempts in
 pages, so there is no fixed 5,000-attempt export limit.
 

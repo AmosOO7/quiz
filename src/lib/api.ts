@@ -44,6 +44,7 @@ interface JsonRecord {
   sectionId?: string;
   comprehensionId?: string;
   points?: number;
+  minimumWords?: number;
   correctOptionIds?: string[];
   correctAnswer?: string;
   options?: JsonRecord[];
@@ -78,6 +79,8 @@ const isRecord = (value: unknown): value is JsonRecord =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const normalizedEmail = (value: unknown) => String(value || "").trim().toLowerCase();
 const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const countWords = (value: unknown) =>
+  String(value || "").trim().split(/\s+/u).filter(Boolean).length;
 const stableId = async (value: string) => {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -287,7 +290,7 @@ function calculateScore(
     const points = Number(question.points) || 0;
     const questionId = question.id || "";
     possibleScore += points;
-    if (question.type === "short") {
+    if (question.type === "short" || question.type === "essay") {
       const manualGrade = manualGrades[questionId];
       if (Number.isFinite(manualGrade)) score += Math.min(points, Math.max(0, manualGrade));
       else needsManualGrading = true;
@@ -327,7 +330,7 @@ async function finalizeAttempt(id: string, type: string): Promise<JsonRecord> {
       status: "submitted",
       submittedAt: new Date().toISOString(),
       submissionType: automatic ? "automatic" : type,
-      completionStatus: questions.some((question) => question.type === "short")
+      completionStatus: questions.some((question) => question.type === "short" || question.type === "essay")
         ? "awaiting_grading"
         : "graded",
     };
@@ -464,12 +467,14 @@ async function route(path: string, init: RequestInit): Promise<Response> {
           sourceQuestions.some((question: JsonRecord) => {
             const options = question.options || [];
             const correctIds = question.correctOptionIds || [];
-            return !["single", "multiple", "boolean", "short"].includes(String(question.type)) ||
+            return !["single", "multiple", "boolean", "short", "essay"].includes(String(question.type)) ||
               !String(question.prompt || "").trim() ||
               !Number.isFinite(Number(question.points)) ||
               Number(question.points) < 0 ||
+              (question.type === "essay" &&
+                (!Number.isInteger(question.minimumWords) || Number(question.minimumWords) < 1 || Number(question.minimumWords) > 100000)) ||
               (question.sectionId !== undefined && !sectionIds.has(question.sectionId)) ||
-              (question.type !== "short" && (
+              (question.type !== "short" && question.type !== "essay" && (
                 options.length < 2 ||
                 options.some((option: JsonRecord) => !String(option.text || "").trim()) ||
                 correctIds.length < 1 ||
@@ -711,7 +716,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         const question = questions.find((item) => item.id === questionId);
         const points = Number(question?.points);
         const numericGrade = Number(grade);
-        if (question?.type !== "short" || !Number.isFinite(numericGrade) || numericGrade < 0 || numericGrade > points)
+        if (!["short", "essay"].includes(String(question?.type)) ||
+            !Number.isFinite(numericGrade) || numericGrade < 0 || numericGrade > points)
           return responseJson({ error: "Each manual grade must be a valid score within that question's points." }, 400);
         grades[questionId] = numericGrade;
       }
@@ -905,6 +911,17 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const type = Date.now() >= Date.parse(String(draft.endAt))
         ? "automatic"
         : body.type === "automatic" ? "automatic" : "manual";
+      if (type === "manual") {
+        const missingMinimum = ((draft.questionsSnapshot || []) as JsonRecord[]).find((question) =>
+          question.type === "essay" &&
+          countWords(answers[String(question.id || "")]) < Number(question.minimumWords || 0),
+        );
+        if (missingMinimum) {
+          return responseJson({
+            error: `Essay "${String(missingMinimum.prompt || "response")}" requires at least ${Number(missingMinimum.minimumWords)} words.`,
+          }, 400);
+        }
+      }
       const submittedAt = new Date().toISOString();
       const finalAttempt = {
         ...draft,
@@ -948,7 +965,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       for (const [questionId, answer] of Object.entries(body.answers || {})) {
         const question = questions.find((item) => item.id === questionId);
         if (!question) continue;
-        if (question.type === "short") answers[questionId] = String(answer || "").slice(0, 5000);
+        if (question.type === "short" || question.type === "essay")
+          answers[questionId] = String(answer || "").slice(0, question.type === "essay" ? 50000 : 5000);
         else {
           const optionIds = new Set((question.options || []).map((option) => option.id));
           answers[questionId] = question.type === "multiple"

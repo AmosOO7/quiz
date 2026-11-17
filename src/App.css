@@ -945,6 +945,17 @@ body {
   color: #64748b;
 }
 
+.essay-response {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.essay-word-count {
+  margin: 0.35rem 0 0;
+  color: #53627a;
+  font-size: 0.9rem;
+}
+
 .candidate-preview {
   display: grid;
   gap: 1rem;
