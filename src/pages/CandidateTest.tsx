@@ -118,6 +118,7 @@ export default function CandidateTest({ quizId }: Props) {
   const [fullscreenActive, setFullscreenActive] = useState(false);
   const [saved, setSaved] = useState(true);
   const [confirmSubmit, setConfirmSubmit] = useState(false);
+  const [essayWordWarning, setEssayWordWarning] = useState<Question[]>([]);
   const submitLock = useRef(false);
   const autoSubmitRetryAt = useRef(0);
   const saveTimer = useRef<number | null>(null);
@@ -178,20 +179,15 @@ export default function CandidateTest({ quizId }: Props) {
       if (!attempt || !resumeToken || submitLock.current) return;
       if (automatic && Date.now() < autoSubmitRetryAt.current) return;
       if (!automatic) {
-        const unmetEssay = questions.find(
+        const unmetEssays = questions.filter(
           (question) =>
             question.type === "essay" &&
             countWords(answers[question.id]) <
               Number(question.minimumWords || 0),
         );
-        if (unmetEssay) {
-          setCurrentIndex(
-            questions.findIndex((question) => question.id === unmetEssay.id),
-          );
+        if (unmetEssays.length > 0) {
+          setEssayWordWarning(unmetEssays);
           setConfirmSubmit(false);
-          setError(
-            `Essay question requires at least ${Number(unmetEssay.minimumWords)} words before you can submit.`,
-          );
           return;
         }
       }
@@ -617,6 +613,53 @@ export default function CandidateTest({ quizId }: Props) {
             onClick={() => void begin()}
           >
             {busy ? "Preparing quiz…" : "Agree and start quiz"}
+          </button>
+        </section>
+      </main>
+    );
+
+  if (page === "test" && essayWordWarning.length > 0)
+    return (
+      <main className="schedule-status essay-word-warning-page">
+        <section className="essay-word-warning-card">
+          <p className="admin-kicker">ESSAY REQUIREMENT</p>
+          <h1>Some essays are below the minimum word count</h1>
+          <p>
+            Add the required words to each essay before submitting your test.
+            Your existing answers are saved on this device.
+          </p>
+          <ul className="essay-word-warning-list">
+            {essayWordWarning.map((question) => {
+              const wordCount = countWords(answers[question.id]);
+              const minimumWords = question.minimumWords ?? 250;
+              return (
+                <li key={question.id}>
+                  <div>
+                    <strong>{question.prompt || "Essay question"}</strong>
+                    <span>
+                      {wordCount} of {minimumWords} words
+                    </span>
+                  </div>
+                  <button
+                    className="admin-primary"
+                    onClick={() => {
+                      setCurrentIndex(
+                        questions.findIndex((item) => item.id === question.id),
+                      );
+                      setEssayWordWarning([]);
+                    }}
+                  >
+                    Continue this essay
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          <button
+            className="admin-secondary"
+            onClick={() => setEssayWordWarning([])}
+          >
+            Return to the test
           </button>
         </section>
       </main>

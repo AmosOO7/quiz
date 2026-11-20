@@ -221,6 +221,71 @@ body {
   gap: 1rem;
 }
 
+.essay-word-warning-page {
+  background: #f5f8fc;
+  text-align: left;
+}
+
+.essay-word-warning-page .essay-word-warning-card {
+  width: min(760px, 100%);
+  max-width: 760px;
+  padding: clamp(1.25rem, 4vw, 2.5rem);
+  border: 1px solid #dce5f0;
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: 0 18px 55px rgba(23, 36, 59, 0.1);
+}
+
+.essay-word-warning-card h1 {
+  margin: 0;
+  color: #17243b;
+}
+
+.essay-word-warning-card > p:not(.admin-kicker) {
+  margin: 0;
+  color: #53627a;
+  line-height: 1.6;
+}
+
+.essay-word-warning-list {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.essay-word-warning-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+}
+
+.essay-word-warning-list li > div {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.essay-word-warning-list li strong {
+  overflow-wrap: anywhere;
+}
+
+.essay-word-warning-list li span {
+  color: #b45309;
+  font-size: 0.9rem;
+}
+
+@media (max-width: 560px) {
+  .essay-word-warning-list li {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}
+
 /* Test instructions and monitoring */
 .instructions-container,
 .confirmation-actions {
