@@ -117,7 +117,7 @@ const publicQuiz = (id: string, value: JsonRecord) => {
   return {
     id,
     ...value,
-    settings,
+    settings: { ...settings, showQuestionNumbers: settings.showQuestionNumbers !== false },
     sections: quizSections(value),
     questions: sectionedQuestions((value.questions || []).map(publicQuestion)),
   };
@@ -205,6 +205,10 @@ async function adminQuiz(id: string): Promise<JsonRecord> {
   return {
     id: quizSnapshot.id,
     ...value,
+    settings: {
+      ...(value.settings || {}),
+      showQuestionNumbers: (value.settings || {}).showQuestionNumbers !== false,
+    },
     sections: quizSections(value),
     questions: sectionedQuestions(((value.questions || []) as JsonRecord[]).map((question) => ({
       ...question,
@@ -389,7 +393,7 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         settings: {
           randomizeQuestions: false, randomizeOptions: false, allowBackNavigation: true,
           releaseResults: false, allowMultipleAttempts: false, access: "public",
-          approvedEmails: [], startAt: null, deadline: null,
+          approvedEmails: [], startAt: null, deadline: null, showQuestionNumbers: true,
         },
         status: "draft", createdAt: now, updatedAt: now, publishedAt: null, publicData: true,
       };

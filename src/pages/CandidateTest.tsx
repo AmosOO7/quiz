@@ -32,6 +32,7 @@ interface Quiz {
     allowBackNavigation: boolean;
     releaseResults: boolean;
     allowMultipleAttempts: boolean;
+    showQuestionNumbers: boolean;
   };
 }
 interface Attempt {
@@ -79,6 +80,8 @@ const countWords = (value: unknown) =>
     .trim()
     .split(/\s+/u)
     .filter(Boolean).length;
+const questionCountLabel = (count: number) =>
+  `${count} ${count === 1 ? "question" : "questions"}`;
 const sessionKey = (quizId: string, email: string) =>
   `quiz-session:${quizId}:${email.toLowerCase()}`;
 const answersKey = (attemptId: string) => `quiz-answers:${attemptId}`;
@@ -537,7 +540,7 @@ export default function CandidateTest({ quizId }: Props) {
           <p className="candidate-description">{quiz.description}</p>
           <div className="quiz-meta">
             <span>◷ {Math.ceil(quiz.durationSeconds / 60)} minutes</span>
-            <span>▤ {quiz.questions.length} questions</span>
+            <span>▤ {questionCountLabel(quiz.questions.length)}</span>
           </div>
           {quiz.instructions && (
             <div className="instruction-copy">{quiz.instructions}</div>
@@ -790,11 +793,17 @@ function QuizTaking(props: {
         <div className="taking-title">
           <p className="admin-kicker">{quiz.title}</p>
           <h1>
-            Question {currentIndex + 1} <span>of {questions.length}</span>
+            {quiz.settings.showQuestionNumbers
+              ? <>Question {currentIndex + 1} <span>of {questions.length}</span></>
+              : "Test in progress"}
           </h1>
-          {question && (
+          {quiz.settings.showQuestionNumbers && question && (
             <p className="section-question-number">
-              {section?.title || "General questions"} · Question{" "}
+              {section?.title ||
+                (sectionQuestions.length === 1
+                  ? "General question"
+                  : "General questions")}{" "}
+              · Question{" "}
               {sectionQuestionIndex + 1} of {sectionQuestions.length}
             </p>
           )}
@@ -889,7 +898,7 @@ function QuizTaking(props: {
             </button>
           )}
         </div>
-        <nav className="question-index" aria-label="Question navigation">
+        {quiz.settings.showQuestionNumbers && <nav className="question-index" aria-label="Question navigation">
           {questions.map((item, index) => (
             <button
               key={item.id}
@@ -909,7 +918,7 @@ function QuizTaking(props: {
               {index + 1}
             </button>
           ))}
-        </nav>
+        </nav>}
       </section>
       {confirmSubmit && (
         <div className="modal-overlay" role="dialog" aria-modal="true">
@@ -920,7 +929,7 @@ function QuizTaking(props: {
             <p>
               {busy
                 ? "Please do not refresh, close, or leave this page. Your answers are being submitted."
-                : `${questions.length - Object.keys(answers).length} question(s) may be unanswered. You cannot change answers after submission.`}
+                : `${questions.length - Object.keys(answers).length} ${questions.length - Object.keys(answers).length === 1 ? "question may" : "questions may"} be unanswered. You cannot change answers after submission.`}
             </p>
             <div className="confirmation-actions">
               <button
