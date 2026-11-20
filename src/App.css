@@ -950,6 +950,11 @@ body {
   overflow-wrap: anywhere;
 }
 
+.question-prompt {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .essay-word-count {
   margin: 0.35rem 0 0;
   color: #53627a;
