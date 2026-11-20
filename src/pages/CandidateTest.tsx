@@ -593,8 +593,8 @@ export default function CandidateTest({ quizId }: Props) {
               onChange={(e) => setConsent(e.target.checked)}
             />
             <span>
-              I understand the activity and answer data described above will be
-              recorded for assessment review.
+              I understand the activity and response data described above will
+              be recorded for assessment review.
             </span>
           </label>
           {error && (
@@ -836,9 +836,13 @@ function QuizTaking(props: {
         <div className="taking-title">
           <p className="admin-kicker">{quiz.title}</p>
           <h1>
-            {quiz.settings.showQuestionNumbers
-              ? <>Question {currentIndex + 1} <span>of {questions.length}</span></>
-              : "Test in progress"}
+            {quiz.settings.showQuestionNumbers ? (
+              <>
+                Question {currentIndex + 1} <span>of {questions.length}</span>
+              </>
+            ) : (
+              "Test in progress"
+            )}
           </h1>
           {quiz.settings.showQuestionNumbers && question && (
             <p className="section-question-number">
@@ -846,8 +850,7 @@ function QuizTaking(props: {
                 (sectionQuestions.length === 1
                   ? "General question"
                   : "General questions")}{" "}
-              · Question{" "}
-              {sectionQuestionIndex + 1} of {sectionQuestions.length}
+              · Question {sectionQuestionIndex + 1} of {sectionQuestions.length}
             </p>
           )}
         </div>
@@ -941,27 +944,29 @@ function QuizTaking(props: {
             </button>
           )}
         </div>
-        {quiz.settings.showQuestionNumbers && <nav className="question-index" aria-label="Question navigation">
-          {questions.map((item, index) => (
-            <button
-              key={item.id}
-              className={
-                index === currentIndex
-                  ? "current"
-                  : answers[item.id]
-                    ? "answered"
-                    : ""
-              }
-              onClick={() => setQuestionIndex(index)}
-              disabled={
-                locked ||
-                (!quiz.settings.allowBackNavigation && index < currentIndex)
-              }
-            >
-              {index + 1}
-            </button>
-          ))}
-        </nav>}
+        {quiz.settings.showQuestionNumbers && (
+          <nav className="question-index" aria-label="Question navigation">
+            {questions.map((item, index) => (
+              <button
+                key={item.id}
+                className={
+                  index === currentIndex
+                    ? "current"
+                    : answers[item.id]
+                      ? "answered"
+                      : ""
+                }
+                onClick={() => setQuestionIndex(index)}
+                disabled={
+                  locked ||
+                  (!quiz.settings.allowBackNavigation && index < currentIndex)
+                }
+              >
+                {index + 1}
+              </button>
+            ))}
+          </nav>
+        )}
       </section>
       {confirmSubmit && (
         <div className="modal-overlay" role="dialog" aria-modal="true">
