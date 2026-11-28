@@ -235,7 +235,7 @@ async function candidateQuiz(id: string): Promise<JsonRecord> {
   if (!snapshot.exists() || snapshot.data().status !== "published" || snapshot.data().publicData !== true)
     throw new Error("Quiz link is invalid or unavailable");
   const quiz = snapshot.data() as JsonRecord;
-  if (quiz.settings?.startAt && Date.now() < Date.parse(quiz.settings.startAt))
+  if (quiz.settings?.startAt && await getServerTime() < Date.parse(quiz.settings.startAt))
     throw new Error("This quiz has not opened yet");
   const result = publicQuiz(snapshot.id, quiz);
   quizCache.set(id, result);
@@ -275,6 +275,22 @@ async function responseJson(value: unknown, status = 200) {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+export async function getServerTime() {
+  let response: Response;
+  try {
+    response = await fetch("/.netlify/functions/server-time", { cache: "no-store" });
+  } catch (reason) {
+    throw new Error("Unable to verify server time. Check your connection and try again.", {
+      cause: reason,
+    });
+  }
+  if (!response.ok) throw new Error("Unable to verify server time. Reconnect and try again.");
+  const result: unknown = await response.json();
+  if (!isRecord(result) || typeof result.serverTime !== "number" || !Number.isFinite(result.serverTime))
+    throw new Error("The server returned an invalid time. Reload the quiz and try again.");
+  return result.serverTime;
 }
 
 function quoteCsv(value: unknown) {
@@ -323,16 +339,17 @@ function calculateScore(
 
 async function finalizeAttempt(id: string, type: string): Promise<JsonRecord> {
   const ref = attemptRef(id);
+  const serverNow = await getServerTime();
   return runTransaction(firestore, async (transaction) => {
     const snapshot = await transaction.get(ref);
     if (!snapshot.exists()) throw new Error("Attempt not found");
     const attempt = snapshot.data() as JsonRecord;
     if (attempt.status === "submitted") return { id, ...attempt };
-    const automatic = Date.now() >= Date.parse(attempt.endAt || "");
+    const automatic = serverNow >= Date.parse(attempt.endAt || "");
     const questions = attempt.questionsSnapshot || [];
     const data = {
       status: "submitted",
-      submittedAt: new Date().toISOString(),
+      submittedAt: new Date(serverNow).toISOString(),
       submissionType: automatic ? "automatic" : type,
       completionStatus: questions.some((question) => question.type === "short" || question.type === "essay")
         ? "awaiting_grading"
@@ -345,7 +362,7 @@ async function finalizeAttempt(id: string, type: string): Promise<JsonRecord> {
 
 async function currentAttempt(snapshot: QueryDocumentSnapshot<DocumentData>): Promise<JsonRecord> {
   const attempt = { id: snapshot.id, ...snapshot.data() } as JsonRecord;
-  if (attempt.status === "in_progress" && Date.now() >= Date.parse(attempt.endAt || ""))
+  if (attempt.status === "in_progress" && await getServerTime() >= Date.parse(attempt.endAt || ""))
     return finalizeAttempt(snapshot.id, "automatic");
   return attempt;
 }
@@ -803,7 +820,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const ref = attemptRef(resumeToken);
       if (settings.access === "restricted" && !(settings.approvedEmails || []).includes(email))
         return responseJson({ error: "This email is not approved for this quiz" }, 403);
-      if (settings.deadline && Date.now() >= Date.parse(settings.deadline))
+      const startMs = await getServerTime();
+      if (settings.deadline && startMs >= Date.parse(settings.deadline))
         return responseJson({ error: "This quiz deadline has passed" }, 410);
       const sourceQuestions = quizQuestions.map((question) => ({
         ...question,
@@ -820,7 +838,6 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const orderedQuestions = questionGroups
         .filter((group) => group.length)
         .flatMap((group) => settings.randomizeQuestions ? shuffled(group) : group);
-      const startMs = Date.now();
       const now = new Date(startMs).toISOString();
       const attempt = {
         quizId: id,
@@ -912,7 +929,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         ? body.answers
         : JSON.parse(localStorage.getItem(localAnswersKey(id)) || JSON.stringify(draft.answers || {}));
       const events = JSON.parse(localStorage.getItem(localEventsKey(id)) || JSON.stringify(draft.events || [])) as JsonRecord[];
-      const type = Date.now() >= Date.parse(String(draft.endAt))
+      const serverNow = await getServerTime();
+      const type = serverNow >= Date.parse(String(draft.endAt))
         ? "automatic"
         : body.type === "automatic" ? "automatic" : "manual";
       if (type === "manual") {
@@ -926,7 +944,7 @@ async function route(path: string, init: RequestInit): Promise<Response> {
           }, 400);
         }
       }
-      const submittedAt = new Date().toISOString();
+      const submittedAt = new Date(serverNow).toISOString();
       const finalAttempt = {
         ...draft,
         comprehensionsSnapshot: draft.sectionsSnapshot || draft.comprehensionsSnapshot || [],
@@ -952,7 +970,7 @@ async function route(path: string, init: RequestInit): Promise<Response> {
     if (!snapshot.exists() || snapshot.data().ownerUid !== user.uid)
       return responseJson({ error: "Attempt not found" }, 404);
     const initial = snapshot.data();
-    const current = initial.status === "in_progress" && Date.now() >= Date.parse(initial.endAt)
+    const current = initial.status === "in_progress" && await getServerTime() >= Date.parse(initial.endAt)
       ? await finalizeAttempt(id, "automatic")
       : { id, ...initial };
     if (!action && method === "GET") {
@@ -1001,13 +1019,36 @@ function isPermissionDenied(reason: unknown) {
   return isRecord(reason) && reason.code === "permission-denied";
 }
 
+async function submissionDeadlinePassed(attemptId: string) {
+  const draftText = localStorage.getItem(localDraftKey(attemptId));
+  if (!draftText) return false;
+  let draft: JsonRecord;
+  try {
+    draft = JSON.parse(draftText) as JsonRecord;
+  } catch (reason) {
+    if (reason instanceof SyntaxError) return false;
+    throw reason;
+  }
+  const endAt = Date.parse(String(draft.endAt || ""));
+  return Number.isFinite(endAt) && await getServerTime() >= endAt;
+}
+
 export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   try {
     return await route(path, init);
   } catch (reason) {
-    const message = isPermissionDenied(reason) && path.includes("/admin/")
-      ? "Admin account check passed, but Firestore denied a dashboard operation. Deploy the current Firestore rules to project quiz-8ffe0, then sign out and back in."
-      : reason instanceof Error ? reason.message : "The Firebase request failed";
-    return responseJson({ error: message }, message.includes("not configured as the administrator") ? 403 : 500);
+    const submissionMatch = /^\/api\/attempts\/([^/]+)\/submit$/.exec(path);
+    const submissionExpired = isPermissionDenied(reason) && submissionMatch
+      ? await submissionDeadlinePassed(submissionMatch[1])
+      : false;
+    const message = submissionExpired
+      ? "The test time has passed, so your submission could not be accepted. Contact the administrator if you believe this is an error."
+      : isPermissionDenied(reason) && path.includes("/admin/")
+        ? "Admin account check passed, but Firestore denied a dashboard operation. Deploy the current Firestore rules to project quiz-8ffe0, then sign out and back in."
+        : reason instanceof Error ? reason.message : "The Firebase request failed";
+    const status = submissionExpired
+      ? 410
+      : message.includes("not configured as the administrator") ? 403 : 500;
+    return responseJson({ error: message }, status);
   }
 }

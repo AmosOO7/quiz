@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiFetch } from "../lib/api";
+import { apiFetch, getServerTime } from "../lib/api";
 
 type QuestionType = "single" | "multiple" | "boolean" | "short" | "essay";
 interface Option {
@@ -124,7 +124,30 @@ export default function CandidateTest({ quizId }: Props) {
   const saveTimer = useRef<number | null>(null);
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
   const saveRevision = useRef(0);
+  const serverClock = useRef<{ serverTime: number; performanceTime: number } | null>(null);
   const normalizedEmail = email.trim().toLowerCase();
+
+  const syncServerTime = useCallback(async () => {
+    const requestStartedAt = performance.now();
+    const serverTime = await getServerTime();
+    const responseReceivedAt = performance.now();
+    const synchronizedTime = serverTime + (responseReceivedAt - requestStartedAt) / 2;
+    serverClock.current = {
+      serverTime: synchronizedTime,
+      performanceTime: responseReceivedAt,
+    };
+    setNow(synchronizedTime);
+    setWarning((current) =>
+      current.startsWith("Server time sync failed.") ? "" : current,
+    );
+  }, []);
+
+  const currentServerTime = useCallback(() => {
+    const clock = serverClock.current;
+    return clock
+      ? clock.serverTime + performance.now() - clock.performanceTime
+      : null;
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -241,7 +264,13 @@ export default function CandidateTest({ quizId }: Props) {
   useEffect(() => {
     if (!attempt || page !== "test" || attempt.status !== "in_progress") return;
     const tick = () => {
-      const current = Date.now();
+      const current = currentServerTime();
+      if (current === null) {
+        void syncServerTime().catch((reason: unknown) =>
+          setError(reason instanceof Error ? reason.message : "Unable to verify server time."),
+        );
+        return;
+      }
       setNow(current);
       if (
         current >= Date.parse(attempt.endAt) &&
@@ -251,8 +280,16 @@ export default function CandidateTest({ quizId }: Props) {
     };
     tick();
     const timer = window.setInterval(tick, 500);
-    return () => window.clearInterval(timer);
-  }, [attempt, page, submit]);
+    const syncTimer = window.setInterval(() => {
+      void syncServerTime().catch(() =>
+        setWarning("Server time sync failed. The countdown is continuing from the last verified server time."),
+      );
+    }, 30_000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(syncTimer);
+    };
+  }, [attempt, page, submit, currentServerTime, syncServerTime]);
 
   useEffect(() => {
     if (!attempt || page !== "test" || !resumeToken) return;
@@ -337,6 +374,7 @@ export default function CandidateTest({ quizId }: Props) {
     setBusy(true);
     setError("");
     try {
+      await syncServerTime();
       if (document.fullscreenEnabled) {
         await document.documentElement.requestFullscreen().catch(() => {
           setWarning(

@@ -59,8 +59,8 @@ while taking the quiz. On submission, the candidate creates one Firestore
 attempt document containing the answers, question snapshot, and activity log.
 No in-progress attempt appears in the admin dashboard; there is no per-answer
 or per-event Firestore write. Admin records are manually provisioned in
-Firestore Console because a browser-only Firebase app has no trusted server to
-securely choose its first administrator.
+Firestore Console because the app has no trusted admin backend to securely
+choose its first administrator.
 
 On the first admin dashboard load, legacy quiz documents are migrated so
 correct answers are moved into admin-only `quizKeys` documents before their
@@ -74,6 +74,10 @@ candidate laptop's clock does not open a scheduled quiz early. Deploy the
 current Firestore rules after updating the app. For older scheduled quizzes,
 unpublish, save the quiz again, and republish it so the server-checked schedule
 timestamps are added.
+If Firestore rejects a submission at the scheduled closing time, the candidate
+sees that the test time has passed instead of a permission error. The quiz
+duration countdown is synchronized with a Netlify server-time function and
+continues between syncs using a monotonic browser clock.
 
 In the quiz editor, add sections for comprehension passages or topics such as
 General Knowledge, Logic, or Law, then add questions directly to each section.
@@ -119,14 +123,15 @@ This estimate is not a guarantee of total project usage or capacity. On Spark,
 requests can fail after a quota is reached. Blaze includes no-cost quotas but
 requires a billing account and can charge for usage above them.
 
-The browser-only design does not provide trusted server execution:
+The app does not provide trusted execution for attempt state:
 
 - The countdown and automatic submission run in the candidate's browser. A
   draft and activity log exist only in that browser until final submission.
   Clearing site data, changing devices, or losing that local draft loses the
   unfinished attempt. A submission made while offline must be retried after
-  reconnecting. Time and submission state cannot be enforced while offline or
-  against a modified browser.
+  reconnecting. Server time keeps the countdown independent of the laptop's
+  wall clock, but the per-attempt duration and submission state cannot be
+  enforced while offline or against a modified browser.
 - Candidate answers are uploaded together at submission. Final scoring is
   calculated in the admin browser when results are reviewed or released; it is
   not server-validated.
@@ -135,5 +140,5 @@ The browser-only design does not provide trusted server execution:
   collected for reporting and is not independently verified.
 
 These are platform limitations, not evidence that a candidate cheated. For
-trusted deadline enforcement or tamper-resistant scoring, a backend would be
-required.
+trusted per-attempt deadline enforcement or tamper-resistant scoring, a backend
+that stores attempt state and validates submissions would be required.
