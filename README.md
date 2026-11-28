@@ -76,10 +76,12 @@ unpublish, save the quiz again, and republish it so the server-checked schedule
 timestamps are added.
 Set **Submission window after deadline** in the quiz editor to allow late
 delivery after the scheduled deadline (for example, 5 minutes). This is only a
-server-time submission grace period: it does not extend the candidate's timer
-or allow starting a new attempt after the deadline. Firestore rules enforce
-the end of the grace period. If a submission arrives after that window, the
-candidate sees that the test time has passed instead of a permission error.
+server-time submission grace period: it does not extend the candidate's timer,
+unlock answers, or allow starting a new attempt after the deadline. The app
+automatically retries a failed submission while the grace window is open.
+Firestore rules enforce the end of that window. If a submission arrives after
+the grace period, the candidate sees that the test time has passed instead of
+a permission error.
 The quiz duration countdown is synchronized with a Netlify server-time
 function and continues between syncs using a monotonic browser clock.
 

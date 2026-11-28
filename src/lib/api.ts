@@ -39,6 +39,7 @@ interface JsonRecord {
   title?: string;
   status?: string;
   endAt?: string;
+  submissionClosesAt?: string;
   startAt?: string;
   durationSeconds?: number;
   type?: string;
@@ -476,6 +477,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const sectionIds = new Set(sourceSections.map((item) => item.id));
       const settings = isRecord(body.settings) ? body.settings : {};
       const approvedEmails: unknown[] = Array.isArray(settings.approvedEmails) ? settings.approvedEmails : [];
+      if (Number(settings.submissionGraceMinutes ?? 0) > 0 && !settings.deadline)
+        return responseJson({ error: "Set an assessment deadline to use a submission window." }, 400);
       if (!String(body.title || "").trim() || String(body.title).trim().length > 160 ||
           !Number.isInteger(body.durationSeconds) || body.durationSeconds < 60 ||
           !Number.isInteger(settings.submissionGraceMinutes ?? 0) ||
@@ -852,6 +855,10 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         .filter((group) => group.length)
         .flatMap((group) => settings.randomizeQuestions ? shuffled(group) : group);
       const now = new Date(startMs).toISOString();
+      const endAt = new Date(Math.min(
+        startMs + durationSeconds * 1000,
+        settings.deadline ? Date.parse(settings.deadline) : Infinity,
+      )).toISOString();
       const attempt = {
         quizId: id,
         quizTitle: quiz.title || "",
@@ -862,7 +869,10 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         status: "in_progress",
         createdAt: now,
         startAt: now,
-        endAt: new Date(Math.min(startMs + durationSeconds * 1000, settings.deadline ? Date.parse(settings.deadline) : Infinity)).toISOString(),
+        endAt,
+        submissionClosesAt: settings.deadline
+          ? new Date(Date.parse(settings.deadline) + Number(settings.submissionGraceMinutes || 0) * 60_000).toISOString()
+          : endAt,
         submittedAt: null,
         submissionType: null,
         durationSeconds,
@@ -968,6 +978,7 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         events,
       };
       delete finalAttempt.sectionsSnapshot;
+      delete finalAttempt.submissionClosesAt;
       delete finalAttempt.id;
       if (new TextEncoder().encode(JSON.stringify(finalAttempt)).byteLength > 900_000)
         return responseJson({ error: "This attempt is too large to submit. Contact the administrator before closing this page." }, 413);
@@ -1032,18 +1043,19 @@ function isPermissionDenied(reason: unknown) {
   return isRecord(reason) && reason.code === "permission-denied";
 }
 
-async function submissionDeadlinePassed(attemptId: string) {
+async function submissionWindowStatus(attemptId: string): Promise<"open" | "closed" | null> {
   const draftText = localStorage.getItem(localDraftKey(attemptId));
-  if (!draftText) return false;
+  if (!draftText) return null;
   let draft: JsonRecord;
   try {
     draft = JSON.parse(draftText) as JsonRecord;
   } catch (reason) {
-    if (reason instanceof SyntaxError) return false;
+    if (reason instanceof SyntaxError) return null;
     throw reason;
   }
-  const endAt = Date.parse(String(draft.endAt || ""));
-  return Number.isFinite(endAt) && await getServerTime() >= endAt;
+  const closesAt = Date.parse(String(draft.submissionClosesAt || ""));
+  if (!Number.isFinite(closesAt)) return null;
+  return await getServerTime() < closesAt ? "open" : "closed";
 }
 
 export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
@@ -1051,16 +1063,20 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
     return await route(path, init);
   } catch (reason) {
     const submissionMatch = /^\/api\/attempts\/([^/]+)\/submit$/.exec(path);
-    const submissionExpired = isPermissionDenied(reason) && submissionMatch
-      ? await submissionDeadlinePassed(submissionMatch[1])
-      : false;
-    const message = submissionExpired
+    const submissionWindow = isPermissionDenied(reason) && submissionMatch
+      ? await submissionWindowStatus(submissionMatch[1])
+      : null;
+    const message = submissionWindow === "closed"
       ? "The test time has passed, so your submission could not be accepted. Contact the administrator if you believe this is an error."
+      : submissionWindow === "open"
+        ? "Your test time has ended, but the submission window is still open. The submission could not be sent yet; keep this page open while it retries."
       : isPermissionDenied(reason) && path.includes("/admin/")
         ? "Admin account check passed, but Firestore denied a dashboard operation. Deploy the current Firestore rules to project quiz-8ffe0, then sign out and back in."
         : reason instanceof Error ? reason.message : "The Firebase request failed";
-    const status = submissionExpired
+    const status = submissionWindow === "closed"
       ? 410
+      : submissionWindow === "open"
+        ? 503
       : message.includes("not configured as the administrator") ? 403 : 500;
     return responseJson({ error: message }, status);
   }
