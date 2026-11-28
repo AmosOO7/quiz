@@ -25,6 +25,7 @@ interface QuizSettings {
   [key: string]: unknown;
   startAt?: string | null;
   deadline?: string | null;
+  submissionGraceMinutes?: number;
   allowMultipleAttempts?: boolean;
   access?: "public" | "restricted";
   approvedEmails?: string[];
@@ -410,7 +411,8 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         settings: {
           randomizeQuestions: false, randomizeOptions: false, allowBackNavigation: true,
           releaseResults: false, allowMultipleAttempts: false, access: "public",
-          approvedEmails: [], startAt: null, deadline: null, showQuestionNumbers: true,
+          approvedEmails: [], startAt: null, deadline: null, submissionGraceMinutes: 0,
+          showQuestionNumbers: true,
         },
         status: "draft", createdAt: now, updatedAt: now, publishedAt: null, publicData: true,
       };
@@ -476,6 +478,9 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const approvedEmails: unknown[] = Array.isArray(settings.approvedEmails) ? settings.approvedEmails : [];
       if (!String(body.title || "").trim() || String(body.title).trim().length > 160 ||
           !Number.isInteger(body.durationSeconds) || body.durationSeconds < 60 ||
+          !Number.isInteger(settings.submissionGraceMinutes ?? 0) ||
+          Number(settings.submissionGraceMinutes ?? 0) < 0 ||
+          Number(settings.submissionGraceMinutes ?? 0) > 1440 ||
           !["public", "restricted"].includes(String(settings.access)) ||
           approvedEmails.some((email: unknown) => typeof email !== "string" || !validEmail.test(normalizedEmail(email))) ||
           (settings.startAt && !Number.isFinite(Date.parse(String(settings.startAt)))) ||
@@ -512,6 +517,9 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         ...quizData,
         accessOpensAt: settings.startAt ? new Date(String(settings.startAt)) : null,
         accessClosesAt: settings.deadline ? new Date(String(settings.deadline)) : null,
+        submissionClosesAt: settings.deadline
+          ? new Date(Date.parse(String(settings.deadline)) + Number(settings.submissionGraceMinutes ?? 0) * 60_000)
+          : null,
         sections: sourceSections,
         questions: publicQuestions,
         publicData: true,
@@ -559,6 +567,7 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         settings: { ...(source.settings || {}), startAt: null, deadline: null },
         accessOpensAt: null,
         accessClosesAt: null,
+        submissionClosesAt: null,
         status: "draft", publishedAt: null, createdAt: now, updatedAt: now,
         publicData: true,
       };
@@ -762,10 +771,14 @@ async function route(path: string, init: RequestInit): Promise<Response> {
       const resumeToken = new Headers(init.headers).get("Authorization")?.replace(/^Bearer\s+/i, "") || "";
       if (resumeToken.length < 32) return responseJson({ attempt: null });
       let snapshot;
+      let firestoreDenied = false;
       try {
         snapshot = await getDoc(attemptRef(resumeToken));
       } catch (reason) {
         if (!isPermissionDenied(reason)) throw reason;
+        firestoreDenied = true;
+      }
+      if (firestoreDenied || !snapshot?.exists()) {
         const draft = localStorage.getItem(localDraftKey(resumeToken));
         if (!draft) return responseJson({ attempt: null });
         const restored = JSON.parse(draft) as JsonRecord;

@@ -74,10 +74,14 @@ candidate laptop's clock does not open a scheduled quiz early. Deploy the
 current Firestore rules after updating the app. For older scheduled quizzes,
 unpublish, save the quiz again, and republish it so the server-checked schedule
 timestamps are added.
-If Firestore rejects a submission at the scheduled closing time, the candidate
-sees that the test time has passed instead of a permission error. The quiz
-duration countdown is synchronized with a Netlify server-time function and
-continues between syncs using a monotonic browser clock.
+Set **Submission window after deadline** in the quiz editor to allow late
+delivery after the scheduled deadline (for example, 5 minutes). This is only a
+server-time submission grace period: it does not extend the candidate's timer
+or allow starting a new attempt after the deadline. Firestore rules enforce
+the end of the grace period. If a submission arrives after that window, the
+candidate sees that the test time has passed instead of a permission error.
+The quiz duration countdown is synchronized with a Netlify server-time
+function and continues between syncs using a monotonic browser clock.
 
 In the quiz editor, add sections for comprehension passages or topics such as
 General Knowledge, Logic, or Law, then add questions directly to each section.

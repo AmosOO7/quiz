@@ -16,7 +16,7 @@ service cloud.firestore {
         && get(adminRecordPath(request.auth.uid)).data.role == "admin";
     }
 
-    function scheduleAllowsAccess(quiz) {
+    function scheduleAllowsCandidateAccess(quiz) {
       return (
         (
           quiz.keys().hasAny(["accessOpensAt"])
@@ -28,12 +28,16 @@ service cloud.firestore {
             )
         )
         && (
-          quiz.keys().hasAny(["accessClosesAt"])
-            ? quiz.accessClosesAt == null || request.time < quiz.accessClosesAt
+          quiz.keys().hasAny(["submissionClosesAt"])
+            ? quiz.submissionClosesAt == null || request.time < quiz.submissionClosesAt
             : (
-              !quiz.keys().hasAny(["settings"])
-              || !quiz.settings.keys().hasAny(["deadline"])
-              || quiz.settings.deadline == null
+              quiz.keys().hasAny(["accessClosesAt"])
+                ? quiz.accessClosesAt == null || request.time < quiz.accessClosesAt
+                : (
+                  !quiz.keys().hasAny(["settings"])
+                  || !quiz.settings.keys().hasAny(["deadline"])
+                  || quiz.settings.deadline == null
+                )
             )
         )
       );
@@ -49,7 +53,7 @@ service cloud.firestore {
         || (
           resource.data.status == "published"
           && resource.data.publicData == true
-          && scheduleAllowsAccess(resource.data)
+          && scheduleAllowsCandidateAccess(resource.data)
         );
       allow list: if isAdmin();
       allow create, update, delete: if isAdmin();
@@ -64,7 +68,7 @@ service cloud.firestore {
         && request.resource.data.ownerUid == request.auth.uid
         && get(/databases/$(database)/documents/quizzes/$(request.resource.data.quizId)).data.status == "published"
         && get(/databases/$(database)/documents/quizzes/$(request.resource.data.quizId)).data.publicData == true
-        && scheduleAllowsAccess(get(/databases/$(database)/documents/quizzes/$(request.resource.data.quizId)).data)
+        && scheduleAllowsCandidateAccess(get(/databases/$(database)/documents/quizzes/$(request.resource.data.quizId)).data)
         && request.resource.data.status == "submitted"
         && request.resource.data.keys().hasOnly([
           "quizId", "quizTitle", "candidateName", "candidateEmail", "ownerUid",

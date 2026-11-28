@@ -20,6 +20,7 @@ interface Quiz {
     allowBackNavigation: boolean; releaseResults: boolean;
     allowMultipleAttempts: boolean; access: "public" | "restricted";
     approvedEmails: string[]; startAt: string | null; deadline: string | null;
+    submissionGraceMinutes?: number;
     showQuestionNumbers: boolean;
   };
 }
@@ -403,6 +404,7 @@ export default function AdminPage() {
           <label className="editor-span">Candidate instructions<textarea rows={3} value={selected.instructions} onChange={(e) => update("instructions", e.target.value)} /></label>
           <label>Opens at<input type="datetime-local" value={localInput(selected.settings.startAt)} onChange={(e) => update("settings", { ...selected.settings, startAt: inputISO(e.target.value) })} /></label>
           <label>Deadline<input type="datetime-local" value={localInput(selected.settings.deadline)} onChange={(e) => update("settings", { ...selected.settings, deadline: inputISO(e.target.value) })} /></label>
+          <label>Submission window after deadline (minutes)<input type="number" min="0" max="1440" step="1" value={selected.settings.submissionGraceMinutes ?? 0} onChange={(e) => update("settings", { ...selected.settings, submissionGraceMinutes: Number(e.target.value) })} /><small>This does not extend the candidate timer. It only allows a delayed submission to reach the server after the deadline.</small></label>
           <label>Access<select value={selected.settings.access} onChange={(e) => update("settings", { ...selected.settings, access: e.target.value as "public" | "restricted" })}><option value="public">Anyone with link</option><option value="restricted">Approved emails only</option></select></label>
           <label className="editor-span">Approved emails (comma or newline separated)<textarea rows={2} value={selected.settings.approvedEmails.join(", ")} onChange={(e) => update("settings", { ...selected.settings, approvedEmails: e.target.value.split(/[,\n]/) })} /></label>
         </div>
