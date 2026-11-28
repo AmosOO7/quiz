@@ -1069,7 +1069,7 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
     const message = submissionWindow === "closed"
       ? "The test time has passed, so your submission could not be accepted. Contact the administrator if you believe this is an error."
       : submissionWindow === "open"
-        ? "Your test time has ended, but the submission window is still open. The submission could not be sent yet; keep this page open while it retries."
+        ? "Your test time has ended and the submission window is still open, but Firestore is rejecting the submission. Keep this page open and contact the administrator to deploy the latest Firestore rules and save the assessment again. The app will keep retrying during the submission window."
       : isPermissionDenied(reason) && path.includes("/admin/")
         ? "Admin account check passed, but Firestore denied a dashboard operation. Deploy the current Firestore rules to project quiz-8ffe0, then sign out and back in."
         : reason instanceof Error ? reason.message : "The Firebase request failed";

@@ -82,6 +82,11 @@ automatically retries a failed submission while the grace window is open.
 Firestore rules enforce the end of that window. If a submission arrives after
 the grace period, the candidate sees that the test time has passed instead of
 a permission error.
+Deploy the latest rules with `npm run deploy:firestore`, then unpublish, save,
+and republish an assessment after changing its submission window so its
+server-side submission cutoff is updated. If a candidate sees that the window
+is open but Firestore is rejecting the submission, an administrator must
+complete these deployment and save steps before the grace period expires.
 The quiz duration countdown is synchronized with a Netlify server-time
 function and continues between syncs using a monotonic browser clock.
 
