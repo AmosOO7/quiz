@@ -1,9 +1,9 @@
 # Quiz platform
 
-The app is a static React/Vite site hosted on Netlify. Firebase Authentication
-and Cloud Firestore provide sign-in and persistence directly from the browser.
-There is no Express backend, Cloud Run service, service-account key, or
-`VITE_API_BASE_URL`.
+This browser-based React/Vite app lets administrators create and manage quizzes,
+then share participant links and review submitted results. Firebase
+Authentication and Cloud Firestore provide sign-in and persistence. The
+project is available under the MIT License; see [LICENSE](./LICENSE).
 
 ## Local development
 
@@ -27,13 +27,18 @@ credentials. Do not commit the local environment file.
 
 ## Firebase setup
 
-In Firebase Console for project `quiz-8ffe0`:
+Before deploying, configure your Firebase project ID in `.firebaserc` and in
+the `--project` option of the `deploy:firestore` script in `package.json`. The
+script passes an explicit project ID, so updating `.firebaserc` alone is not
+enough.
+
+In Firebase Console for the project you configured:
 
 1. In **Authentication → Sign-in method**, enable **Email/Password** and
    **Anonymous**. Admins sign in with email/password; candidates are silently
    assigned anonymous Firebase identities so their attempts can be isolated.
-2. In **Authentication → Settings → Authorized domains**, add
-   `quazeez.netlify.app` (and any custom domain).
+2. In **Authentication → Settings → Authorized domains**, add the Netlify
+   subdomain assigned to your site and any custom domains you use.
 3. In **Firestore Database**, create the database if it does not exist.
 4. Deploy the Firestore rules and indexes from this project:
 
@@ -106,6 +111,10 @@ The admin CSV export downloads every attempt for a quiz. It reads attempts in
 pages, so there is no fixed 5,000-attempt export limit.
 
 ## Publish on Netlify
+
+Netlify is the documented deployment target because the app uses a Netlify
+Function to retrieve server time. The `vercel.json` rewrite only supports
+client-side routes; it does not provide that function.
 
 Connect this repository to Netlify. Use build command `npm run build` and
 publish directory `dist` (configured in `netlify.toml`). Set these required
