@@ -392,12 +392,14 @@ async function refreshResultShares(
   const shares = await getDocs(query(resultShares, where("attemptId", "==", attemptId)));
   const snapshot = sharedQuestions(questions, answers, manualGrades);
   for (const share of shares.docs) {
-    const grades = await getDocs(collection(share.ref, "grades"));
     const batch = writeBatch(firestore);
     batch.update(share.ref, snapshot);
-    grades.docs
-      .filter((grade) => !Object.hasOwn(snapshot.gradeLimits, grade.id))
-      .forEach((grade) => batch.delete(grade.ref));
+    if (share.data().mode === "grade") {
+      const grades = await getDocs(collection(share.ref, "grades"));
+      grades.docs
+        .filter((grade) => !Object.hasOwn(snapshot.gradeLimits, grade.id))
+        .forEach((grade) => batch.delete(grade.ref));
+    }
     await batch.commit();
   }
 }
