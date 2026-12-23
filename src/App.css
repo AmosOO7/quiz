@@ -1061,11 +1061,47 @@ body {
   color: #64748b;
 }
 
-.share-actions {
-  min-width: 190px;
+.bulk-result-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem;
+  border: 1px solid #dbeafe;
+  border-radius: 12px;
+  background: #f8fbff;
+  padding: 0.8rem;
 }
 
-.share-actions a {
+.bulk-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-right: auto;
+  font-weight: 600;
+}
+
+.bulk-result-actions input[type="checkbox"],
+.results-table-wrap input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: #2563eb;
+}
+
+.created-share-links {
+  display: grid;
+  gap: 0.6rem;
+  margin-top: 1rem;
+  border: 1px solid #dbeafe;
+  border-radius: 12px;
+  padding: 1rem;
+}
+
+.created-share-links p {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.created-share-links a {
   overflow-wrap: anywhere;
   font-size: 0.9rem;
 }

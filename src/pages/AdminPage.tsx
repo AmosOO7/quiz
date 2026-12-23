@@ -93,7 +93,13 @@ export default function AdminPage() {
   const [exportingQuizId, setExportingQuizId] = useState<string | null>(null);
   const [deletingAttemptsQuizId, setDeletingAttemptsQuizId] = useState<string | null>(null);
   const [results, setResults] = useState<Result[]>([]);
-  const [shareLinks, setShareLinks] = useState<Record<string, string>>({});
+  const [shareLinks, setShareLinks] = useState<Record<string, {
+    url: string;
+    candidateName: string;
+    mode: "view" | "grade";
+  }>>({});
+  const [selectedAttemptIds, setSelectedAttemptIds] = useState<string[]>([]);
+  const [bulkAction, setBulkAction] = useState("");
   const [resultsPage, setResultsPage] = useState(1);
   const [resultsCursors, setResultsCursors] = useState<Array<string | null>>([null]);
   const [resultsTotal, setResultsTotal] = useState(0);
@@ -289,6 +295,8 @@ export default function AdminPage() {
   };
   const showResults = async (id: string) => {
     setError("");
+    setShareLinks({});
+    setSelectedAttemptIds([]);
     try {
       setResultsFor(id);
       setResultsSearch("");
@@ -301,6 +309,7 @@ export default function AdminPage() {
     const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
     const data = await request<{ attempts: Result[]; nextCursor: string | null; total: number }>(`/api/admin/quizzes/${id}/results${query}`);
     setResults(data.attempts);
+    setSelectedAttemptIds([]);
     setResultsTotal(data.total);
     setResultsPage(page);
     setResultsCursors((previous) => {
@@ -341,6 +350,91 @@ export default function AdminPage() {
     .sort((a, b) => resultsSort === "score"
       ? (b.percentage ?? -1) - (a.percentage ?? -1)
       : String(b.startAt || b.createdAt || "").localeCompare(String(a.startAt || a.createdAt || "")));
+  const selectedResults = results.filter((result) => selectedAttemptIds.includes(result.id));
+  const submittedSelection = selectedResults.filter((result) => result.status === "submitted");
+  const gradingSelection = submittedSelection.filter((result) => result.completionStatus === "awaiting_grading");
+  const toggleVisibleSelection = () => {
+    const visibleIds = visibleResults.map((result) => result.id);
+    const allVisibleSelected = visibleIds.length > 0 &&
+      visibleIds.every((id) => selectedAttemptIds.includes(id));
+    setSelectedAttemptIds((current) => allVisibleSelected
+      ? current.filter((id) => !visibleIds.includes(id))
+      : [...new Set([...current, ...visibleIds])]);
+  };
+  const bulkCreateResultShares = async (mode: "view" | "grade") => {
+    const targets = mode === "grade" ? gradingSelection : submittedSelection;
+    if (!targets.length || bulkAction) return;
+    setBulkAction(mode);
+    setError("");
+    setNotice("");
+    const outcomes = await Promise.allSettled(targets.map(async (attempt) => {
+      const { token } = await request<{ token: string }>(`/api/admin/attempts/${attempt.id}/share`, {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      });
+      return {
+        id: attempt.id,
+        url: `${window.location.origin}/result/${token}`,
+        candidateName: attempt.candidateName || "Candidate",
+        mode,
+      };
+    }));
+    const links = outcomes.flatMap((outcome) => outcome.status === "fulfilled" ? [outcome.value] : []);
+    let clipboardCopied = false;
+    if (links.length) {
+      setShareLinks((current) => ({
+        ...current,
+        ...Object.fromEntries(links.map(({ id, ...share }) => [`${id}:${mode}`, share])),
+      }));
+      try {
+        await navigator.clipboard.writeText(
+          links.map(({ candidateName, url }) => `${candidateName}: ${url}`).join("\n"),
+        );
+        clipboardCopied = true;
+      } catch {
+        setError("Links were created, but clipboard access was denied. Copy them from the links list below.");
+      }
+    }
+    const failures = outcomes.length - links.length;
+    setNotice(`${links.length} ${mode === "grade" ? "grading" : "view-only"} link${links.length === 1 ? "" : "s"} created${failures ? `; ${failures} failed` : ""}.${clipboardCopied ? " Links copied to clipboard." : ""}`);
+    if (failures) {
+      const reasons = outcomes
+        .filter((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected")
+        .map((outcome) => outcome.reason instanceof Error ? outcome.reason.message : "Request failed");
+      setError(`Some links could not be created: ${[...new Set(reasons)].join("; ")}`);
+    }
+    setBulkAction("");
+  };
+  const bulkApplySharedGrades = async () => {
+    if (!gradingSelection.length || bulkAction) return;
+    setBulkAction("apply");
+    setError("");
+    setNotice("");
+    const outcomes = await Promise.allSettled(gradingSelection.map((attempt) =>
+      request<{ applied: number }>(`/api/admin/attempts/${attempt.id}/apply-shared-grades`, {
+        method: "POST",
+      }),
+    ));
+    const appliedCount = outcomes
+      .filter((outcome): outcome is PromiseFulfilledResult<{ applied: number }> => outcome.status === "fulfilled")
+      .reduce((total, outcome) => total + outcome.value.applied, 0);
+    const failures = outcomes.length - outcomes.filter((outcome) => outcome.status === "fulfilled").length;
+    if (resultsFor) {
+      try {
+        await loadResults(resultsFor, resultsCursors[resultsPage - 1] || null, resultsPage);
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "Results could not be refreshed");
+      }
+    }
+    setNotice(`${appliedCount} shared mark${appliedCount === 1 ? "" : "s"} applied across selected results${failures ? `; ${failures} result${failures === 1 ? "" : "s"} had no applicable marks or failed` : ""}.`);
+    if (failures) {
+      const reasons = outcomes
+        .filter((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected")
+        .map((outcome) => outcome.reason instanceof Error ? outcome.reason.message : "Request failed");
+      if (reasons.length) setError(`Some selected results could not be updated: ${[...new Set(reasons)].join("; ")}`);
+    }
+    setBulkAction("");
+  };
   const showAttempt = async (attempt: Result) => {
     setDetailFor(detailFor === attempt.id ? null : attempt.id);
     if (activityEvents[attempt.id]) return;
@@ -348,33 +442,6 @@ export default function AdminPage() {
       const events = await request<Array<{ id: string; type: string; at: string }>>(`/api/admin/attempts/${attempt.id}/events`);
       setActivityEvents((previous) => ({ ...previous, [attempt.id]: events }));
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Activity could not be loaded"); }
-  };
-  const createResultShare = async (attempt: Result, mode: "view" | "grade") => {
-    setError("");
-    try {
-      const { token } = await request<{ token: string }>(`/api/admin/attempts/${attempt.id}/share`, {
-        method: "POST",
-        body: JSON.stringify({ mode }),
-      });
-      const url = `${window.location.origin}/result/${token}`;
-      setShareLinks((previous) => ({ ...previous, [`${attempt.id}:${mode}`]: url }));
-      await copyText(url, mode === "grade" ? "Grading link" : "Result link");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "The result link could not be created");
-    }
-  };
-  const applySharedGrades = async (attempt: Result) => {
-    setError("");
-    try {
-      const result = await request<{ applied: number }>(`/api/admin/attempts/${attempt.id}/apply-shared-grades`, {
-        method: "POST",
-      });
-      if (resultsFor)
-        await loadResults(resultsFor, resultsCursors[resultsPage - 1] || null, resultsPage);
-      setNotice(`${result.applied} shared mark${result.applied === 1 ? "" : "s"} applied to the result.`);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Shared grades could not be applied");
-    }
   };
   const gradeShortAnswers = async (attemptId: string) => {
     try {
@@ -515,27 +582,52 @@ export default function AdminPage() {
           <span>Page {resultsPage} of {Math.max(1, Math.ceil(resultsTotal / 50))}</span>
           <button className="admin-secondary" disabled={!resultsCursors[resultsPage]} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage] || null, resultsPage + 1)}>Next</button>
         </div>
+        <div className="bulk-result-actions">
+          <label className="bulk-select-all">
+            <input
+              type="checkbox"
+              checked={visibleResults.length > 0 && visibleResults.every((result) => selectedAttemptIds.includes(result.id))}
+              onChange={toggleVisibleSelection}
+            />
+            Select all visible
+          </label>
+          <span>{selectedResults.length} selected</span>
+          <button className="admin-secondary" disabled={!submittedSelection.length || Boolean(bulkAction)} onClick={() => void bulkCreateResultShares("view")}>
+            {bulkAction === "view" ? "Creating links…" : `Create view-only links (${submittedSelection.length})`}
+          </button>
+          <button className="admin-secondary" disabled={!gradingSelection.length || Boolean(bulkAction)} onClick={() => void bulkCreateResultShares("grade")}>
+            {bulkAction === "grade" ? "Creating links…" : `Create grading links (${gradingSelection.length})`}
+          </button>
+          <button className="admin-primary" disabled={!gradingSelection.length || Boolean(bulkAction)} onClick={() => void bulkApplySharedGrades()}>
+            {bulkAction === "apply" ? "Applying marks…" : `Apply shared marks (${gradingSelection.length})`}
+          </button>
+        </div>
         {results.length ? <div className="results-table-wrap"><table>
-          <thead><tr><th>Candidate</th><th>Status</th><th>Score</th><th>Started</th><th>Submitted</th><th>Submission</th><th>Review & sharing</th></tr></thead>
+          <thead><tr><th>Select</th><th>Candidate</th><th>Status</th><th>Score</th><th>Started</th><th>Submitted</th><th>Submission</th><th>Review</th></tr></thead>
           <tbody>{visibleResults.map((result) => <tr key={result.id}>
+            <td><input
+              type="checkbox"
+              aria-label={`Select ${result.candidateName}'s result`}
+              checked={selectedAttemptIds.includes(result.id)}
+              onChange={(event) => setSelectedAttemptIds((current) => event.target.checked
+                ? [...new Set([...current, result.id])]
+                : current.filter((id) => id !== result.id))}
+            /></td>
             <td>{result.candidateName}<small>{result.candidateEmail}</small></td>
             <td>{result.completionStatus || result.status}</td>
             <td>{result.score ?? "Needs grading"}{result.percentage !== undefined ? ` (${result.percentage}%)` : ""}</td>
             <td>{result.startAt ? new Date(result.startAt).toLocaleString() : "—"}</td>
             <td>{result.submittedAt ? new Date(result.submittedAt).toLocaleString() : "—"}</td>
             <td>{result.submissionType === "automatic" ? "Auto (time expired)" : result.submissionType || "—"}</td>
-            <td className="share-actions">
-              <button className="text-button" onClick={() => void showAttempt(result)}>Review answers & activity</button>
-              <button className="text-button" disabled={result.status !== "submitted"} onClick={() => void createResultShare(result, "view")}>Create view-only link</button>
-              <button className="text-button" disabled={result.status !== "submitted" || result.completionStatus !== "awaiting_grading"} onClick={() => void createResultShare(result, "grade")}>Create grading link</button>
-              {result.completionStatus === "awaiting_grading" && <button className="text-button" onClick={() => void applySharedGrades(result)}>Apply shared marks</button>}
-              {(["view", "grade"] as const).map((mode) => {
-                const url = shareLinks[`${result.id}:${mode}`];
-                return url ? <a key={mode} href={url} target="_blank" rel="noreferrer">{mode === "view" ? "Open view link" : "Open grading link"}</a> : null;
-              })}
-            </td>
+            <td><button className="text-button" onClick={() => void showAttempt(result)}>Review answers & activity</button></td>
           </tr>)}</tbody>
         </table>
+        {Object.keys(shareLinks).length > 0 && <section className="created-share-links">
+          <h3>Created share links</h3>
+          {Object.entries(shareLinks).map(([key, share]) => {
+            return <p key={key}><strong>{share.candidateName} · {share.mode === "grade" ? "Grading" : "View-only"}</strong> <a href={share.url} target="_blank" rel="noreferrer">{share.url}</a></p>;
+          })}
+        </section>}
         {results.filter((result) => result.id === detailFor).map((result) => (
           <article className="attempt-review" key={result.id}>
             <div className="section-title">
