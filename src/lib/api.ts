@@ -69,10 +69,12 @@ interface JsonRecord {
 }
 const quizzes = collection(firestore, "quizzes");
 const attempts = collection(firestore, "quizAttempts");
+const resultShares = collection(firestore, "resultShares");
 const adminRef = (uid: string) => doc(firestore, "admins", uid);
 const quizRef = (id: string) => doc(firestore, "quizzes", id);
 const keyRef = (id: string) => doc(firestore, "quizKeys", id);
 const attemptRef = (id: string) => doc(firestore, "quizAttempts", id);
+const resultShareRef = (id: string) => doc(firestore, "resultShares", id);
 const localDraftKey = (id: string) => `quiz-draft:${id}`;
 const localAnswersKey = (id: string) => `quiz-answers:${id}`;
 const localEventsKey = (id: string) => `quiz-events:${id}`;
@@ -339,6 +341,65 @@ function calculateScore(
   };
 }
 
+function sharedQuestions(
+  questions: JsonRecord[],
+  answers: Record<string, string | string[]>,
+  manualGrades: Record<string, number>,
+) {
+  const grade = calculateScore(questions, answers, manualGrades);
+  const gradeLimits: Record<string, number> = {};
+  const shared = questions.map((question) => {
+    const id = String(question.id || "");
+    const result = grade.gradedAnswers[id] as JsonRecord;
+    const pending = result.status === "needs_manual_grading";
+    if (pending && ["short", "essay"].includes(String(question.type)))
+      gradeLimits[id] = Number(question.points) || 0;
+    return {
+      id,
+      prompt: String(question.prompt || ""),
+      type: String(question.type || ""),
+      points: Number(question.points) || 0,
+      minimumWords: Number(question.minimumWords) || undefined,
+      sectionId: String(question.sectionId || ""),
+      options: (question.options || []).map((option) => ({
+        id: String(option.id || ""),
+        text: String(option.text || ""),
+      })),
+      answer: result.answer ?? null,
+      pointsAwarded: result.points,
+      correct: result.correct,
+      needsManualGrading: pending,
+    };
+  });
+  return {
+    questions: shared,
+    gradeLimits,
+    score: grade.score,
+    possibleScore: grade.possibleScore,
+    percentage: grade.percentage,
+    completionStatus: grade.needsManualGrading ? "awaiting_grading" : "graded",
+  };
+}
+
+async function refreshResultShares(
+  attemptId: string,
+  questions: JsonRecord[],
+  answers: Record<string, string | string[]>,
+  manualGrades: Record<string, number>,
+) {
+  const shares = await getDocs(query(resultShares, where("attemptId", "==", attemptId)));
+  const snapshot = sharedQuestions(questions, answers, manualGrades);
+  for (const share of shares.docs) {
+    const grades = await getDocs(collection(share.ref, "grades"));
+    const batch = writeBatch(firestore);
+    batch.update(share.ref, snapshot);
+    grades.docs
+      .filter((grade) => !Object.hasOwn(snapshot.gradeLimits, grade.id))
+      .forEach((grade) => batch.delete(grade.ref));
+    await batch.commit();
+  }
+}
+
 async function finalizeAttempt(id: string, type: string): Promise<JsonRecord> {
   const ref = attemptRef(id);
   const serverNow = await getServerTime();
@@ -376,6 +437,38 @@ async function route(path: string, init: RequestInit): Promise<Response> {
   const pathname = url.pathname.replace(/\/+$/, "");
   const parts = pathname.split("/").filter(Boolean);
   const apiParts = parts[0] === "api" ? parts.slice(1) : parts;
+
+  if (apiParts[0] === "result-shares" && apiParts[1]) {
+    const token = apiParts[1];
+    const ref = resultShareRef(token);
+    const snapshot = await getDoc(ref);
+    if (!snapshot.exists()) return responseJson({ error: "This result link is unavailable." }, 404);
+    const share = snapshot.data();
+    if (apiParts.length === 2 && method === "GET") {
+      const grades = share.mode === "grade"
+        ? await getDocs(collection(ref, "grades"))
+        : null;
+      return responseJson({
+        share: { id: token, ...share },
+        grades: Object.fromEntries((grades?.docs || []).map((grade) => [grade.id, grade.data().points])),
+      });
+    }
+    if (apiParts[2] === "grades" && apiParts[3] && method === "PUT") {
+      await ensureSignedIn(true);
+      if (share.mode !== "grade")
+        return responseJson({ error: "This link does not allow grading." }, 403);
+      const questionId = apiParts[3];
+      const gradeLimit = Number((share.gradeLimits || {})[questionId]);
+      const points = Number(body.points);
+      if (!Number.isFinite(gradeLimit) || !Number.isFinite(points) || points < 0 || points > gradeLimit)
+        return responseJson({ error: "Enter a valid score within this question's point limit." }, 400);
+      await setDoc(doc(collection(ref, "grades"), questionId), {
+        points,
+        updatedAt: new Date().toISOString(),
+      });
+      return responseJson({ ok: true });
+    }
+  }
 
   if (apiParts[0] === "admin" && apiParts[1] === "session" && method === "GET") {
     await requireAdmin();
@@ -453,6 +546,18 @@ async function route(path: string, init: RequestInit): Promise<Response> {
           const eventSnapshot = await getDocs(collection(attempt.ref, "events"));
           for (const event of eventSnapshot.docs) {
             batch.delete(event.ref);
+            pendingWrites += 1;
+            if (pendingWrites >= 450) await commitBatch();
+          }
+          const shares = await getDocs(query(resultShares, where("attemptId", "==", attempt.id)));
+          for (const share of shares.docs) {
+            const grades = await getDocs(collection(share.ref, "grades"));
+            for (const grade of grades.docs) {
+              batch.delete(grade.ref);
+              pendingWrites += 1;
+              if (pendingWrites >= 450) await commitBatch();
+            }
+            batch.delete(share.ref);
             pendingWrites += 1;
             if (pendingWrites >= 450) await commitBatch();
           }
@@ -761,7 +866,76 @@ async function route(path: string, init: RequestInit): Promise<Response> {
         ...result,
         completionStatus: result.needsManualGrading ? "awaiting_grading" : "graded",
       });
+      await refreshResultShares(id, questions, existing.answers || {}, combinedGrades);
       return responseJson({ ok: true });
+    }
+    if (action === "share" && method === "POST") {
+      const ref = attemptRef(id);
+      const snapshot = await getDoc(ref);
+      if (!snapshot.exists()) return responseJson({ error: "Attempt not found" }, 404);
+      const attempt = snapshot.data();
+      if (attempt.status !== "submitted")
+        return responseJson({ error: "Only submitted attempts can be shared." }, 400);
+      const mode = body.mode;
+      if (mode !== "view" && mode !== "grade")
+        return responseJson({ error: "Choose view-only or grading access." }, 400);
+      const questions = await scoringQuestions(attempt.quizId, attempt.questionsSnapshot || []);
+      const shared = sharedQuestions(questions, attempt.answers || {}, attempt.manualGrades || {});
+      if (mode === "grade" && shared.completionStatus !== "awaiting_grading")
+        return responseJson({ error: "This attempt has no unanswered manual-grading questions." }, 400);
+      const token = crypto.randomUUID();
+      const shareData = {
+        mode,
+        attemptId: id,
+        quizTitle: String(attempt.quizTitle || "Assessment"),
+        candidateName: String(attempt.candidateName || "Candidate"),
+        submittedAt: String(attempt.submittedAt || ""),
+        sections: quizSections({
+          sections: attempt.sectionsSnapshot,
+          comprehensions: attempt.comprehensionsSnapshot,
+        }),
+        ...shared,
+      };
+      if (new TextEncoder().encode(JSON.stringify(shareData)).byteLength > 900_000)
+        return responseJson({ error: "This result is too large to share as a single link." }, 413);
+      await setDoc(resultShareRef(token), shareData);
+      return responseJson({ token, mode });
+    }
+    if (action === "apply-shared-grades" && method === "POST") {
+      const ref = attemptRef(id);
+      const snapshot = await getDoc(ref);
+      if (!snapshot.exists()) return responseJson({ error: "Attempt not found" }, 404);
+      const attempt = snapshot.data();
+      if (attempt.status !== "submitted")
+        return responseJson({ error: "Only submitted attempts can be updated." }, 400);
+      const questions = await scoringQuestions(attempt.quizId, attempt.questionsSnapshot || []);
+      const shares = await getDocs(query(resultShares, where("attemptId", "==", id)));
+      const externalGrades: Record<string, number> = {};
+      for (const share of shares.docs) {
+        if (share.data().mode !== "grade") continue;
+        const grades = await getDocs(collection(share.ref, "grades"));
+        for (const grade of grades.docs) {
+          const question = questions.find((item) => item.id === grade.id);
+          const points = Number(grade.data().points);
+          if (!["short", "essay"].includes(String(question?.type)) ||
+              !Number.isFinite(points) || points < 0 || points > Number(question?.points))
+            return responseJson({ error: "A shared mark is invalid. No grades were applied." }, 400);
+          if (Object.hasOwn(externalGrades, grade.id) && externalGrades[grade.id] !== points)
+            return responseJson({ error: "Shared graders submitted conflicting marks. Resolve the marks before applying them." }, 409);
+          externalGrades[grade.id] = points;
+        }
+      }
+      if (!Object.keys(externalGrades).length)
+        return responseJson({ error: "No shared grades have been submitted yet." }, 400);
+      const manualGrades = { ...(attempt.manualGrades || {}), ...externalGrades };
+      const result = calculateScore(questions, attempt.answers || {}, manualGrades);
+      await updateDoc(ref, {
+        manualGrades,
+        ...result,
+        completionStatus: result.needsManualGrading ? "awaiting_grading" : "graded",
+      });
+      await refreshResultShares(id, questions, attempt.answers || {}, manualGrades);
+      return responseJson({ applied: Object.keys(externalGrades).length });
     }
   }
 

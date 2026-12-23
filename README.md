@@ -110,6 +110,16 @@ grading; if the timer expires first, the work is still submitted for review.
 The admin CSV export downloads every attempt for a quiz. It reads attempts in
 pages, so there is no fixed 5,000-attempt export limit.
 
+Administrators can create separate view-only and grading links from the
+results table. Shared result pages show the candidate's name, responses, and
+score, but not their email, activity log, or the quiz answer key. A grading
+link allows its recipient to score only unanswered short-answer and essay
+questions. After grading, use **Apply shared marks** in the administrator
+results table to add those marks to the official attempt and CSV export.
+These are bearer links: anyone who receives a link can use its permissions,
+so share them privately. Deploy the current Firestore rules before using
+shared links.
+
 ## Publish on Netlify
 
 Netlify is the documented deployment target because the app uses a Netlify

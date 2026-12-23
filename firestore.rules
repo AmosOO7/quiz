@@ -124,6 +124,31 @@ service cloud.firestore {
       }
     }
 
+    match /resultShares/{shareId} {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin();
+
+      match /grades/{questionId} {
+        function parentSharePath() {
+          return /databases/$(database)/documents/resultShares/$(shareId);
+        }
+
+        allow get, list: if exists(parentSharePath())
+          && get(parentSharePath()).data.mode == "grade";
+        allow create, update: if signedIn()
+          && exists(parentSharePath())
+          && get(parentSharePath()).data.mode == "grade"
+          && get(parentSharePath()).data.gradeLimits.keys().hasAny([questionId])
+          && request.resource.data.keys().hasOnly(["points", "updatedAt"])
+          && request.resource.data.points is number
+          && request.resource.data.points >= 0
+          && request.resource.data.points <= get(parentSharePath()).data.gradeLimits[questionId]
+          && request.resource.data.updatedAt is string;
+        allow delete: if isAdmin();
+      }
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

@@ -4,6 +4,7 @@ import "./App.css";
 const AdminPage = lazy(() => import("./pages/AdminPage"));
 const AdminSetupPage = lazy(() => import("./pages/AdminSetupPage"));
 const CandidateTest = lazy(() => import("./pages/CandidateTest"));
+const SharedResultPage = lazy(() => import("./pages/SharedResultPage"));
 
 function App() {
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
@@ -13,6 +14,9 @@ function App() {
 
   const match = path.match(/^\/quiz\/([A-Za-z0-9_-]+)$/);
   if (match) return <Suspense fallback={loading}><CandidateTest quizId={match[1]} /></Suspense>;
+
+  const resultMatch = path.match(/^\/result\/([A-Za-z0-9_-]+)$/);
+  if (resultMatch) return <Suspense fallback={loading}><SharedResultPage shareId={resultMatch[1]} /></Suspense>;
 
   return (
     <main className="landing-shell">

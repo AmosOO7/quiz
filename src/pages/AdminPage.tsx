@@ -93,6 +93,7 @@ export default function AdminPage() {
   const [exportingQuizId, setExportingQuizId] = useState<string | null>(null);
   const [deletingAttemptsQuizId, setDeletingAttemptsQuizId] = useState<string | null>(null);
   const [results, setResults] = useState<Result[]>([]);
+  const [shareLinks, setShareLinks] = useState<Record<string, string>>({});
   const [resultsPage, setResultsPage] = useState(1);
   const [resultsCursors, setResultsCursors] = useState<Array<string | null>>([null]);
   const [resultsTotal, setResultsTotal] = useState(0);
@@ -348,6 +349,33 @@ export default function AdminPage() {
       setActivityEvents((previous) => ({ ...previous, [attempt.id]: events }));
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Activity could not be loaded"); }
   };
+  const createResultShare = async (attempt: Result, mode: "view" | "grade") => {
+    setError("");
+    try {
+      const { token } = await request<{ token: string }>(`/api/admin/attempts/${attempt.id}/share`, {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      });
+      const url = `${window.location.origin}/result/${token}`;
+      setShareLinks((previous) => ({ ...previous, [`${attempt.id}:${mode}`]: url }));
+      await copyText(url, mode === "grade" ? "Grading link" : "Result link");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The result link could not be created");
+    }
+  };
+  const applySharedGrades = async (attempt: Result) => {
+    setError("");
+    try {
+      const result = await request<{ applied: number }>(`/api/admin/attempts/${attempt.id}/apply-shared-grades`, {
+        method: "POST",
+      });
+      if (resultsFor)
+        await loadResults(resultsFor, resultsCursors[resultsPage - 1] || null, resultsPage);
+      setNotice(`${result.applied} shared mark${result.applied === 1 ? "" : "s"} applied to the result.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Shared grades could not be applied");
+    }
+  };
   const gradeShortAnswers = async (attemptId: string) => {
     try {
       const rawGrades = manualGrades[attemptId] || {};
@@ -469,7 +497,45 @@ export default function AdminPage() {
       <div className="dashboard-stats"><div><span>Total quizzes</span><strong>{quizzes.length}</strong></div><div><span>Published</span><strong>{quizzes.filter((q) => q.status === "published" && !isCompletedQuiz(q, now)).length}</strong></div><div><span>Completed</span><strong>{quizzes.filter((q) => isCompletedQuiz(q, now)).length}</strong></div><div><span>Candidate attempts</span><strong>{quizzes.reduce((sum, quiz) => sum + (quiz.participantCount || 0), 0)}</strong></div></div>
       <div className="section-title"><div><h2>Your quizzes</h2><p>Draft, published, and completed assessments</p></div><button className="admin-primary" onClick={() => void createQuiz()} disabled={busy}>＋ Create quiz</button></div>
       {quizzes.length === 0 ? <div className="empty-state"><h3>Your quiz library starts here</h3><p>Create your first assessment and add questions without changing code.</p><button className="admin-primary" onClick={() => void createQuiz()}>Create your first quiz</button></div> : <div className="quiz-list">{quizzes.map((quiz) => <article className="quiz-card" key={quiz.id}><div className="quiz-card-main"><span className={`status-pill status-${quiz.status}`}>{quiz.status}</span><h3>{quiz.title}</h3><p>{quiz.description || "No description yet"}</p><small>{questionCountLabel(quiz.questions.length)} · {Math.round(quiz.durationSeconds / 60)} min · {quiz.participantCount || 0} attempts</small></div>                                    <div className="quiz-card-actions">{quiz.status !== "published" && <button className="admin-secondary" onClick={() => setSelected(quiz)}>Edit</button>}{quiz.status === "published" && <span className={`status-pill ${isCompletedQuiz(quiz, now) ? "status-draft" : "status-published"}`}>{isCompletedQuiz(quiz, now) ? "completed" : "published"}</span>}{quiz.status === "published" && <button className="admin-secondary" onClick={() => void unpublishQuiz(quiz.id)}>Unpublish</button>}{quiz.status === "published" && <button className="admin-secondary" onClick={() => void copyText(`${window.location.origin}/quiz/${quiz.id}`, "Participant link")}>Copy participant link</button>}<button className="admin-secondary" onClick={() => void duplicateQuiz(quiz.id)}>Duplicate</button><button className="admin-secondary" onClick={() => void showResults(quiz.id)}>Results</button>{quiz.status !== "published" && <button className="text-button danger-text" onClick={() => void deleteQuiz(quiz.id)}>Delete</button>}</div></article>)}</div>}
-      {resultsFor && <section className="results-panel"><div className="section-title"><h2>Participant results · {resultsTotal}</h2><div className="result-actions"><button className="admin-secondary" onClick={() => void releaseResults(resultsFor)}>Release scores</button><button className="admin-secondary" onClick={() => void exportResults(resultsFor)}>Export CSV</button><button className="text-button danger-text" disabled={resultsTotal === 0 || deletingAttemptsQuizId === resultsFor} onClick={() => void deleteAllAttempts(resultsFor)}>{deletingAttemptsQuizId === resultsFor ? "Deleting…" : "Delete all attempts"}</button><button className="text-button" onClick={() => setResultsFor(null)}>Close</button></div></div><div className="result-filters"><input placeholder="Filter this page by name or email" value={resultsSearch} onChange={(e) => setResultsSearch(e.target.value)} /><select value={resultsStatus} onChange={(e) => setResultsStatus(e.target.value)}><option value="all">All statuses</option><option value="in_progress">In progress</option><option value="submitted">Submitted</option></select><select value={resultsSort} onChange={(e) => setResultsSort(e.target.value)}><option value="date">Newest first</option><option value="score">Highest score first</option></select><button className="admin-secondary" disabled={resultsPage <= 1} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage - 2] || null, resultsPage - 1)}>Previous</button><span>Page {resultsPage} of {Math.max(1, Math.ceil(resultsTotal / 50))}</span><button className="admin-secondary" disabled={!resultsCursors[resultsPage]} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage] || null, resultsPage + 1)}>Next</button></div>{results.length ? <div className="results-table-wrap"><table><thead><tr><th>Candidate</th><th>Status</th><th>Score</th><th>Started</th><th>Submitted</th><th>Submission</th><th>Review</th></tr></thead><tbody>{visibleResults.map((result) => <tr key={result.id}><td>{result.candidateName}<small>{result.candidateEmail}</small></td><td>{result.completionStatus || result.status}</td><td>{result.score ?? "Needs grading"}{result.percentage !== undefined ? ` (${result.percentage}%)` : ""}</td><td>{result.startAt ? new Date(result.startAt).toLocaleString() : "—"}</td><td>{result.submittedAt ? new Date(result.submittedAt).toLocaleString() : "—"}</td><td>{result.submissionType === "automatic" ? "Auto (time expired)" : result.submissionType || "—"}</td><td><button className="text-button" onClick={() => void showAttempt(result)}>Review answers & activity</button></td></tr>)}</tbody></table>
+      {resultsFor && <section className="results-panel">
+        <div className="section-title">
+          <h2>Participant results · {resultsTotal}</h2>
+          <div className="result-actions">
+            <button className="admin-secondary" onClick={() => void releaseResults(resultsFor)}>Release scores</button>
+            <button className="admin-secondary" onClick={() => void exportResults(resultsFor)}>Export CSV</button>
+            <button className="text-button danger-text" disabled={resultsTotal === 0 || deletingAttemptsQuizId === resultsFor} onClick={() => void deleteAllAttempts(resultsFor)}>{deletingAttemptsQuizId === resultsFor ? "Deleting…" : "Delete all attempts"}</button>
+            <button className="text-button" onClick={() => setResultsFor(null)}>Close</button>
+          </div>
+        </div>
+        <div className="result-filters">
+          <input placeholder="Filter this page by name or email" value={resultsSearch} onChange={(e) => setResultsSearch(e.target.value)} />
+          <select value={resultsStatus} onChange={(e) => setResultsStatus(e.target.value)}><option value="all">All statuses</option><option value="in_progress">In progress</option><option value="submitted">Submitted</option></select>
+          <select value={resultsSort} onChange={(e) => setResultsSort(e.target.value)}><option value="date">Newest first</option><option value="score">Highest score first</option></select>
+          <button className="admin-secondary" disabled={resultsPage <= 1} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage - 2] || null, resultsPage - 1)}>Previous</button>
+          <span>Page {resultsPage} of {Math.max(1, Math.ceil(resultsTotal / 50))}</span>
+          <button className="admin-secondary" disabled={!resultsCursors[resultsPage]} onClick={() => void loadResults(resultsFor, resultsCursors[resultsPage] || null, resultsPage + 1)}>Next</button>
+        </div>
+        {results.length ? <div className="results-table-wrap"><table>
+          <thead><tr><th>Candidate</th><th>Status</th><th>Score</th><th>Started</th><th>Submitted</th><th>Submission</th><th>Review & sharing</th></tr></thead>
+          <tbody>{visibleResults.map((result) => <tr key={result.id}>
+            <td>{result.candidateName}<small>{result.candidateEmail}</small></td>
+            <td>{result.completionStatus || result.status}</td>
+            <td>{result.score ?? "Needs grading"}{result.percentage !== undefined ? ` (${result.percentage}%)` : ""}</td>
+            <td>{result.startAt ? new Date(result.startAt).toLocaleString() : "—"}</td>
+            <td>{result.submittedAt ? new Date(result.submittedAt).toLocaleString() : "—"}</td>
+            <td>{result.submissionType === "automatic" ? "Auto (time expired)" : result.submissionType || "—"}</td>
+            <td className="share-actions">
+              <button className="text-button" onClick={() => void showAttempt(result)}>Review answers & activity</button>
+              <button className="text-button" disabled={result.status !== "submitted"} onClick={() => void createResultShare(result, "view")}>Create view-only link</button>
+              <button className="text-button" disabled={result.status !== "submitted" || result.completionStatus !== "awaiting_grading"} onClick={() => void createResultShare(result, "grade")}>Create grading link</button>
+              {result.completionStatus === "awaiting_grading" && <button className="text-button" onClick={() => void applySharedGrades(result)}>Apply shared marks</button>}
+              {(["view", "grade"] as const).map((mode) => {
+                const url = shareLinks[`${result.id}:${mode}`];
+                return url ? <a key={mode} href={url} target="_blank" rel="noreferrer">{mode === "view" ? "Open view link" : "Open grading link"}</a> : null;
+              })}
+            </td>
+          </tr>)}</tbody>
+        </table>
         {results.filter((result) => result.id === detailFor).map((result) => (
           <article className="attempt-review" key={result.id}>
             <div className="section-title">
