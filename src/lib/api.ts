@@ -359,7 +359,9 @@ function sharedQuestions(
       prompt: String(question.prompt || ""),
       type: String(question.type || ""),
       points: Number(question.points) || 0,
-      minimumWords: Number(question.minimumWords) || undefined,
+      ...(Number.isFinite(Number(question.minimumWords)) && Number(question.minimumWords) > 0
+        ? { minimumWords: Number(question.minimumWords) }
+        : {}),
       sectionId: String(question.sectionId || ""),
       options: (question.options || []).map((option) => ({
         id: String(option.id || ""),
@@ -367,7 +369,7 @@ function sharedQuestions(
       })),
       answer: result.answer ?? null,
       pointsAwarded: result.points,
-      correct: result.correct,
+      ...(typeof result.correct === "boolean" ? { correct: result.correct } : {}),
       needsManualGrading: pending,
     };
   });
